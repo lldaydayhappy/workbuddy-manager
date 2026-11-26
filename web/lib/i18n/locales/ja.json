@@ -418,6 +418,8 @@
     "sortDescending": "降順",
     "sortDirectionToggle": "現在は{direction}。並び順を切り替え",
     "sortAddedHint": "このパネルで記録した追加日時で並べ替えます。追加日時が不明な既存アカウントや直接コピーしたファイルは最後に表示します。",
+    "pageSize": "1ページあたり",
+    "pageSizeAria": "1ページに表示するアカウント数",
     "pageInfo": "全 {total} 件 · {page} / {pages} ページ",
     "noMatchTitle": "一致するアカウントがありません",
     "noMatchDesc": "別のキーワードを試すか、状態の絞り込みを「すべて」に戻してください。",
@@ -633,7 +635,9 @@
     "reloginQueueEmptyDesc": "再ログインは認証情報やセッションの修復用です。上流の利用禁止は解除できません。",
     "reloginQueueCurrentHint": "疎通確認、または再認証ログインを開始",
     "reloginQueueWaitingCount": "一覧（全 {count} 件）",
-    "reloginQueueListHint": "行をクリックで切替 · 再ログインは直接開始"
+    "reloginQueueListHint": "行をクリックで切替 · 再ログインは直接開始",
+    "badgeNeedsRelogin": "● 再ログイン",
+    "badgeNeedsReloginTitle": "ログイン状態が上流で無効化されました（請求照会が 401 を返し続けています）。「再ログイン」から再スキャンしてください。成功すると自動で解除されます。"
   },
   "whatsNew": {
     "title": "今回の更新：v{version}",

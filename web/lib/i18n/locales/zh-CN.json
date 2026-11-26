@@ -418,6 +418,8 @@
     "sortDescending": "降序",
     "sortDirectionToggle": "当前{direction}，点击切换排序方向",
     "sortAddedHint": "按本面板记录的添加时间排序；旧账号或直接拷贝的账号没有历史添加时间，排在最后。",
+    "pageSize": "每页",
+    "pageSizeAria": "每页显示多少个账号",
     "pageInfo": "共 {total} 个账号 · 第 {page} / {pages} 页",
     "noMatchTitle": "没有匹配的账号",
     "noMatchDesc": "换个关键词，或把状态筛选切回「全部」。",
@@ -633,7 +635,9 @@
     "reloginQueueEmptyDesc": "重新登录只适用于凭证或会话失效，不会解除上游账号封禁。",
     "reloginQueueCurrentHint": "测试其连通性，或发起重新授权登录",
     "reloginQueueWaitingCount": "列表（共 {count} 个）",
-    "reloginQueueListHint": "点击行跳转 · 点重登直达"
+    "reloginQueueListHint": "点击行跳转 · 点重登直达",
+    "badgeNeedsRelogin": "● 需重登",
+    "badgeNeedsReloginTitle": "登录态已被上游作废（积分查询连续返回 401）。请点「重登」重新扫码；重新登录成功后该标记会自动清除。"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",

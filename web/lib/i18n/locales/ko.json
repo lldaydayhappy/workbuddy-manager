@@ -418,6 +418,8 @@
     "sortDescending": "내림차순",
     "sortDirectionToggle": "현재 {direction}; 정렬 방향 전환",
     "sortAddedHint": "이 패널에 기록된 추가 시간으로 정렬합니다. 기록이 없는 기존 계정이나 직접 복사한 파일은 마지막에 표시합니다.",
+    "pageSize": "페이지당",
+    "pageSizeAria": "페이지당 표시할 계정 수",
     "pageInfo": "총 {total}개 · {page} / {pages} 페이지",
     "noMatchTitle": "일치하는 계정이 없습니다",
     "noMatchDesc": "다른 키워드를 입력하거나 상태 필터를 “전체”로 되돌리세요.",
@@ -633,7 +635,9 @@
     "reloginQueueEmptyDesc": "다시 로그인은 인증 정보나 세션을 복구할 때 사용합니다. 업스트림 계정 차단은 해제되지 않습니다.",
     "reloginQueueCurrentHint": "연결을 테스트하거나 재인증 로그인을 시작하세요",
     "reloginQueueWaitingCount": "목록(총 {count}개)",
-    "reloginQueueListHint": "행 클릭으로 전환 · 재로그인은 바로 시작"
+    "reloginQueueListHint": "행 클릭으로 전환 · 재로그인은 바로 시작",
+    "badgeNeedsRelogin": "● 재로그인",
+    "badgeNeedsReloginTitle": "로그인 상태가 업스트림에서 무효화되었습니다(청구 조회가 401을 계속 반환). '재로그인'으로 다시 스캔하세요. 성공하면 자동으로 해제됩니다."
   },
   "whatsNew": {
     "title": "이번 업데이트: v{version}",
