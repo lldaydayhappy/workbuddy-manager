@@ -699,6 +699,17 @@ export interface RequestLog {
    */
   first_token_ms: number | null;
   /**
+   * 首帧延迟（毫秒，issue #493）：从发起上游请求到收到第一个**带负载的
+   * `data:` 帧**。不区分 role / 推理 / 正文，与上游 TTFB 同口径。
+   * null = 未采集（非流式请求、只有保活帧与 [DONE] 的空流、或升级前的旧记录）。
+   *
+   * 与 first_token_ms 并存的原因：后者要等到首个含正文或推理的 delta，
+   * `effort=max` 推理阶段很长时两者能差上百秒。判断「建连/排队快慢」只能看
+   * 这一列，否则会把「模型想了多久」误读成「上游多久开始回话」。
+   * 注意 0 是合法值（同一秒内就回帧），判断缺失必须用 `!= null`。
+   */
+  first_frame_ms: number | null;
+  /**
    * 提示词缓存的三段 token（issue #69）：上游（腾讯）在流式末帧 usage 里给。
    * **null = 上游没给这三个字段**（老上游），与「给了 0」不是一回事——
    * 后者代表这次请求确实没命中缓存。界面据此显示「—」而不是 0%。
@@ -1753,6 +1764,49 @@ export interface PgSyncTestResult {
   ok: boolean;
   message: string;
   server_version?: string;
+}
+
+/* ── 数据库维护（设置 → 数据备份，issue #492 第二步）──── */
+
+/** 服务端固定统计的几张主要表；不存在时后端返回 0。 */
+export interface DatabaseTableCounts {
+  request_logs: number;
+  tap_turns: number;
+  checkin_logs: number;
+  account_risk_events: number;
+  task_logs: number;
+}
+
+/**
+ * 最近一次维护结果。`kind='prune'` 是周期清理，`kind='compact'` 是手动压缩；
+ * `ok=false` 时带 `error`（原库未被替换）。
+ */
+export interface DatabaseMaintenanceLast {
+  kind: 'prune' | 'compact' | string;
+  at: number;
+  ok: boolean;
+  before_bytes?: number;
+  after_bytes?: number;
+  saved_bytes?: number;
+  duration_ms?: number;
+  removed?: number;
+  error?: string;
+}
+
+export interface DatabaseStatus {
+  db_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  tables: DatabaseTableCounts;
+  last: DatabaseMaintenanceLast | null;
+}
+
+export interface DatabaseCompactResult {
+  ok: boolean;
+  before_bytes: number;
+  after_bytes: number;
+  saved_bytes: number;
+  duration_ms: number;
 }
 
 /* ── 页面监控（watchdog）──────────────────────────────── */
