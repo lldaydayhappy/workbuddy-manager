@@ -400,9 +400,14 @@ export default function DashboardPage() {
    *     处理完了（两种机制同属这一类，只是实现不同）。
    */
   const unusable = availability.notLoaded + availability.disabled
-    + availability.neverSucceeded + availability.cooling;
+    + availability.neverSucceeded + availability.cooling
+    + availability.needsRelogin;
 
-  const valid = scoped.filter((a) => !a.is_expired).length;
+  // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
+  // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
+  const valid = scoped.filter(
+    (a) => !a.is_expired && availabilityOf(a) !== 'needsRelogin',
+  ).length;
   const expiring = scoped.filter((a) => a.remain_seconds > 0 && a.remain_seconds < 3600).length;
   // 积分余额合计（仅统计已同步到的账号）
   // 优先用实时查询到的积分，其次上游 /status 的（可能滞后的）值
@@ -538,7 +543,12 @@ export default function DashboardPage() {
                 ? t('dashboard.groupsPartial', {n: failedGroups.length})
                 : t('state.partialFailed')
           }
-          onRetry={reload}
+          onRetry={() => {
+            // 积分是独立取数线：只 reload 主 hook 不会清掉 creditsState.errors，
+            // 横幅会一直挂着（直到下一次 30 秒心跳）而用户以为重试没生效。
+            reload();
+            creditsState.reload();
+          }}
         />
       )}
 
@@ -901,12 +911,12 @@ export default function DashboardPage() {
                         interval={flowXAxis.interval}
                         tickFormatter={(v) => flowXAxis.format(v)}
                       />
-                      {/* 双 Y 轴：收入常是几千、支出常是几十。同一根轴会把支出压成
-                          贴着 0 的直线，等于没画。左轴收入、右轴支出，颜色与曲线对应。 */}
-                      <YAxis yAxisId="inc" tickLine={false} axisLine={false} fontSize={11}
-                             stroke="var(--chart-2)" width={52} />
-                      <YAxis yAxisId="exp" orientation="right" tickLine={false} axisLine={false}
-                             fontSize={11} stroke="var(--destructive)" width={48} />
+                      {/* 单 Y 轴（issue #500）：收入与支出同单位（积分），必须共用一根
+                          刻度。以前的双轴各自缩放，33 倍的量级差在图上只剩「差不多高」，
+                          读者会得出相反的结论；支出小时贴着 0 是真实比例，比较量级本来
+                          就该看这一点（要同时看清两条趋势可用柱状/缩短时段）。 */}
+                      <YAxis tickLine={false} axisLine={false} fontSize={11}
+                             stroke="var(--muted-foreground)" width={52} />
                       <Tooltip
                         contentStyle={{
                           background: 'var(--popover)',
@@ -922,10 +932,10 @@ export default function DashboardPage() {
                         }}
                       />
                       <Legend wrapperStyle={{fontSize: 11}} />
-                      <Line yAxisId="inc" type="monotone" dataKey="income"
+                      <Line type="monotone" dataKey="income"
                             name={t('dashboard.income')} stroke="var(--chart-2)"
                             strokeWidth={2} dot={false} />
-                      <Line yAxisId="exp" type="monotone" dataKey="expense"
+                      <Line type="monotone" dataKey="expense"
                             name={t('dashboard.expense')} stroke="var(--destructive)"
                             strokeWidth={2} dot={false} />
                     </LineChart>
@@ -946,7 +956,7 @@ export default function DashboardPage() {
           <span className="text-sm font-medium">{t('dashboard.healthSnapshot')}</span>
           {/* 各档汇总：一眼看清「有几个能真用」。文案与账号页共用同一套键，
               两页不会出现「一个叫在线、一个叫正常」这种漂移。 */}
-          {(['online', 'notLoaded', 'cooling', 'neverSucceeded', 'disabled', 'expired', 'unknown'] as AvailabilityTier[])
+          {(['online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled', 'expired', 'unknown'] as AvailabilityTier[])
             .filter((tier) => availability[tier] > 0)
             .map((tier) => (
               <span
