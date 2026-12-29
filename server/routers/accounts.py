@@ -25,7 +25,7 @@ from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
     accountcache, accountorder, accountrisk, checkinstatus, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
-    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, proxyroutes, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.creditreserve import (
     CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
@@ -747,8 +747,18 @@ def _account_file_operation():
 
 
 @router.get('/proxies')
-def available_proxies(user: dict = Depends(security.current_user)) -> dict:
-    return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+def available_proxies(request: Request, regions: bool = False,
+                      user: dict = Depends(security.current_user)) -> dict:
+    routes = config.proxy_routes()
+    result = {'routes': sorted(routes), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    # 选线路只需要地区。旧客户端、只读用户和 API Token 仍只拿到线路名。
+    if (regions and user.get('role') == 'admin'
+            and getattr(request.state, 'token_id', None) is None):
+        result['regions'] = {
+            name: probe['country'] for name, probe in proxyroutes.health(routes).items()
+            if name in routes and probe.get('ok') and probe.get('country')
+        }
+    return result
 
 
 @router.put('/accounts/{filename}/proxy')
@@ -3325,6 +3335,20 @@ def _probe_auth(filename: str, directory: Path) -> dict:
     return auth
 
 
+async def _probe_group_model(group: dict, auth: dict, model: str) -> dict:
+    """同址组手动探测和网关共享等待。读到已有等待时不重复计时。"""
+    if not auth.get('access_token') or not upstreamsvc.uses_local_group_pool(group):
+        return await tencent.probe_model(auth, model)
+    realm = routable_realm(auth)
+    if realm and (wait := grouppool.local_model_busy_wait(group, realm, model)):
+        return {'status': 'rate', 'code': '14003', 'reason': 'model_busy', 'retry_after': wait,
+                'latency_ms': 0, 'message': f'模型繁忙，已跳过探测，请 {wait} 秒后再试。'}
+    detail = await tencent.probe_model(auth, model)
+    if realm and detail.get('reason') == 'model_busy' and (wait := detail.get('retry_after')):
+        grouppool.note_local_model_busy(group, realm, model, wait)
+    return detail
+
+
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
@@ -3332,7 +3356,13 @@ async def account_test(filename: str, upstream_id: int | None = Query(None),
     base_dir = _require_dir(group)
     # 单号与批量探测共用同一份认证解析，保留值、线路和所属版本必须与余额核验一致。
     auth = _probe_auth(filename, base_dir)
-    ok, message = await tencent.probe_account(auth)
+    if upstreamsvc.uses_local_group_pool(group):
+        detail = await _probe_group_model(group, auth, tencent.DEFAULT_PROBE_MODEL)
+        if detail.get('reason') == 'model_busy':
+            return {'ok': False, **detail}
+        ok, message = detail['status'] == 'ok', detail['message']
+    else:
+        ok, message = await tencent.probe_account(auth)
     if not ok and tencent.classify_probe_result(ok, message)[0] == spendguard.CODE:
         return {'ok': False, 'message': message, 'status': spendguard.CODE}
     if ok:
@@ -3474,7 +3504,7 @@ async def probe_models(body: dict = Body(...),
                 else:
                     try:
                         detail = await asyncio.wait_for(
-                            tencent.probe_model(auth, model),
+                            _probe_group_model(group, auth, model),
                             timeout=_PROBE_REQUEST_TIMEOUT,
                         )
                     except asyncio.TimeoutError:
