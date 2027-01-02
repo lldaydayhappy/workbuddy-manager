@@ -73,14 +73,16 @@ function Stop-Manager {
 function Start-Manager {
     if (-not $python) {
         # 未准备好运行时就启动网关，会让定时任务回退到系统 PATH。
-        Write-Error "未找到可用的 Python 环境（.runtime\python 或 .venv），请先运行 windows\prepare.ps1 完成准备"
-        return
+        throw "未找到可用的 Python 环境（.runtime\python 或 .venv），请先运行 windows\prepare.ps1 完成准备"
     }
     Set-WbPythonEnvironment -Python $python
     $upstreamStart = Join-Path $root 'upstream\start-workbuddy2api.cmd'
     if (Test-Path $upstreamStart) {
         Write-Host "正在启动上游 workbuddy2api 服务..."
-        & cmd.exe /c $upstreamStart
+        & cmd.exe /d /c $upstreamStart
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "本机网关启动失败（退出码 $LASTEXITCODE）。将继续启动管理面板，请查看上方错误并检查 upstream\wb2api.exe。"
+        }
     }
 
     if (Get-ManagerProcess) { Write-Host "端口 $port 已被占用，服务似乎已在运行（用 status 确认）"; return }
@@ -95,14 +97,16 @@ function Start-Manager {
     )
     $proc = Start-Process -FilePath $python -ArgumentList $uvicornArgs `
         -WorkingDirectory $root -WindowStyle Hidden `
-        -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+        -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -ErrorAction Stop
+    if ($null -eq $proc -or $proc.Id -le 0) { throw '管理面板启动失败，未取得有效的进程 ID。' }
     Start-Sleep -Seconds 4
     if ($proc.HasExited) {
-        Write-Host "启动失败（退出码 $($proc.ExitCode)），错误日志尾部："
+        $detail = if ($null -ne $proc.ExitCode) { "（退出码 $($proc.ExitCode)）" }
+        Write-Host "管理面板启动失败$detail，错误日志尾部："
         Get-Content $errLog -Tail 20 -ErrorAction SilentlyContinue
-        return
+        exit 1
     }
-    Write-Host "已启动，PID $($proc.Id)，日志：$outLog"
+    Write-Host "管理面板进程已启动，PID $($proc.Id)，日志：$outLog"
 }
 
 switch ($Action) {

@@ -145,6 +145,22 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `54610e449e0e4bb1bfc348eeb6e029de03135e0df152afd7905a79d84a200d15`，源码标识为
 `d839a67009fc31a312de15bdcef20d042bc297b32b26829883bad1cd6595599a`。
 
+v2.20.0 在上述 v2.19.4 基线上依次应用 0120 至 0128，合计 127 份补丁，保留 0118 的空号。
+
+- 0120、0121、0122 分别增加模型冷却时间解析、账号优先级及路由策略、生成请求直连开关。
+- 0123 把旧状态文件测试的冷却时间改为相对时间。0124 处理个人账单中已用积分的微小尾差。0125 修复 Windows 启动脚本误报成功。
+- 0126 加强线路绑定、优先级和热加载的校验，避免把拒绝或中断当作可重发请求。0127 增加按账号统计的低缓存保护。0128 统一两份路由测试的 Go 格式。
+
+配套附件 SHA-256 为
+`d82984c38ea2870ed6fbdf671a0010b9f2b4c6cb1904f3b63a717b9141ebff25`，源码标识为
+`ca1eb83260984575ea10717087fbf23354fedfe2c12affa29be6480e537e9985`。
+用相同源文件、权限、工具链和以下固定说明重打包时，压缩包及成员均使用固定时间戳。
+
+```sh
+python dev/pack_fixed_upstream_src.py /path/to/v2.19.4/upstream -o /path/to/output \
+  --stamp 'v2.20.0: account priorities, routing and proxy controls, model cooldowns, precise balances, cache guard and startup checks'
+```
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

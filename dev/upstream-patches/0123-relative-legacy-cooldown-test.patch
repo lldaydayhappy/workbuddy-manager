@@ -1,0 +1,24 @@
+diff --git a/internal/pool/pool_test.go b/internal/pool/pool_test.go
+index 9458ba19f32dbe92a4fba2a0e257fcb2659cecca..680559f47b9fd87fa42daf05f769e0e4ba0ea3c4 100644
+--- a/internal/pool/pool_test.go
++++ b/internal/pool/pool_test.go
+@@ -1836,7 +1836,9 @@ func TestLoadLegacyStateFile(t *testing.T) {
+ 	// 旧 state.json 只含 credits/until/disabled 等老字段，缺熔断/在途/成功率新字段。
+ 	dir := t.TempDir()
+ 	fp := filepath.Join(dir, "state.json")
+-	legacy := `{"accounts":{"legacy":{"credits":123,"until":"2027-01-01T04:00:00+08:00","cool_kind":1,"reason":"余额不足"}}}`
++	// 保持旧格式的 +08:00 偏移，按秒生成仍在冷却期内的样本。
++	until := time.Now().In(time.FixedZone("UTC+8", 8*60*60)).Truncate(time.Second).Add(time.Hour)
++	legacy := fmt.Sprintf(`{"accounts":{"legacy":{"credits":123,"until":"%s","cool_kind":1,"reason":"余额不足"}}}`, until.Format(time.RFC3339))
+ 	if err := os.WriteFile(fp, []byte(legacy), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -1846,7 +1848,7 @@ func TestLoadLegacyStateFile(t *testing.T) {
+ 	if !ok {
+ 		t.Fatal("legacy account should load")
+ 	}
+-	if st.Credits != 123 || !st.Cooling || st.Reason != "余额不足" {
++	if st.Credits != 123 || !st.Cooling || st.Reason != "余额不足" || !st.Until.Equal(until) {
+ 		t.Errorf("legacy state misloaded: %+v", st)
+ 	}
+ 	// 运行态新字段默认零值。

@@ -53,6 +53,46 @@ def _cases():
     yield 'international', GLOBAL, intl, dict(general=71.25, frozen=0, plan_base=71.25,
                                               plan_bonus=0, addon=0, benefit=0)
 
+    # #657 已用量来自减法，可能有数十位尾差。保留原始文本，不经浮点数中转。
+    tail = '745.379999939999999999999999999999999998'
+    reward = _cycle('775', '745.37999994', '29.62000006', PackageCode='reward', TotalCount=24)
+    source = _cycle('775', tail, '29.62000006', Kind='benefit', TotalCount=24)
+    source['CapacityUnit'] = 'credit'
+    residual = dict(Packages=[reward], CreditGroups=[source], TotalCredits='29.62000006')
+    yield 'international_used_tail', GLOBAL, residual, dict(general=29.62000006, benefit=29.62000006, frozen=0)
+    yield 'domestic_used_tail', CN, dict(Packages=[dict(reward, CycleUsedCapacity=tail)]), dict(
+        general=29.62000006, frozen=0)
+    yield 'max_length_used_tail', GLOBAL, dict(residual, CreditGroups=[
+        dict(source, CycleUsedCapacity=tail.ljust(64, '9')),
+    ]), dict(general=29.62000006, benefit=29.62000006, frozen=0)
+    yield 'above_reserve_used_tail', GLOBAL, dict(cn, CreditGroups=[
+        *groups[:3], dict(groups[3], CycleUsedCapacity='4.99999999000000000000000000000000001'), groups[4],
+    ]), dict(general=50.00000001, frozen=0, plan_base=15, benefit=35.00000001,
+             plan_bonus=0, addon=0, model_exclusive=0)
+    yield 'equal_reserve_used_carry', CN, dict(Packages=[
+        _cycle(60, '9.999999999999999999999999999999999999', 50, PackageCode='trial'),
+    ]), dict(general=50, frozen=0)
+    limit = '92233720368.54775807'
+    for label, used, expected in (
+        ('max_carry', '92233720368.547758069999999999999999999', dict(general=0, frozen=0)),
+        ('max_exceeded', '92233720368.547758070000000000000000001', 'amount'),
+        ('carry_overflow', '92233720368.547758079999999999999999999', 'amount'),
+    ):
+        yield label, CN, dict(Packages=[_cycle(limit, used, 0, PackageCode='limit')]), expected
+    for label, value in (
+        ('exponent', '7.4537999994e2'), ('negative_zero', '-0.0000000000000000000000000000000000'),
+        ('overlong', tail.ljust(65, '9')), ('bad_suffix', tail + 'x'), ('genuine_ninth', '745.379999939'),
+        ('wrong_eighth', '745.379999949999999999999999999999999998'),
+        ('residual_limit_below', '745.3799999399999999'), ('residual_limit_above', '745.3799999400000001'),
+    ):
+        yield label, GLOBAL, dict(residual, CreditGroups=[dict(source, CycleUsedCapacity=value)]), 'amount'
+    for key, value in (('CycleTotalCapacity', '59.9999999999999999999999999999999999'),
+                       ('CycleRemainCapacity', '50.0000000099999999999999999999999999'),
+                       ('CycleFrozenCapacity', '0.0000000000000000000000000000000001')):
+        yield 'strict_' + key, CN, dict(Packages=[
+            dict(_cycle(60, '9.99999999', '50.00000001', PackageCode='trial'), **{key: value}),
+        ]), 'amount'
+
     # 套餐余量含冻结或已扣冻结，来源组反过来。扣除专属后恰好等于 50，不可放行。
     for label, remain, exclusive in [('gross', 80, 25), ('net', 75, 30)]:
         data = dict(Packages=[_cycle(90, 10, remain, 5, PackageCode='bundle')],

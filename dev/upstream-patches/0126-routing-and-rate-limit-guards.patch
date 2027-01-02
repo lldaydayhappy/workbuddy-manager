@@ -1,0 +1,2039 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 443fa9099ce8d296457320290023f8707a68d74d..cf06e3745766882d0c71839079e8cc51e9c3b982 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -220,7 +220,7 @@ type Config struct {
+ 	AccountRouting struct {
+ 		Strategy           string `json:"strategy"`             // round_robin / weighted_round_robin / priority_fill
+ 		Affinity           *bool  `json:"affinity"`             // 缺省 true
+-		AffinityTTLSeconds int    `json:"affinity_ttl_seconds"` // 0..86400，缺省 1800
++		AffinityTTLSeconds *int   `json:"affinity_ttl_seconds"` // 缺省沿用 session_sticky.ttl，0 停用
+ 		Failover           string `json:"failover"`             // tier_fallback / fail_closed
+ 	} `json:"account_routing"`
+ 
+@@ -300,7 +300,6 @@ func Default() *Config {
+ 	c.SessionSticky.GCInterval = "5m"
+ 	c.AccountRouting.Strategy = "weighted_round_robin"
+ 	c.AccountRouting.Affinity = nil
+-	c.AccountRouting.AffinityTTLSeconds = 1800
+ 	c.AccountRouting.Failover = "tier_fallback"
+ 	return c
+ }
+@@ -331,14 +330,16 @@ func decodeConfig(raw []byte) (*Config, error) {
+ 			return nil, err
+ 		}
+ 	}
+-	applyEnv(c)
++	if err := applyEnv(c); err != nil {
++		return nil, err
++	}
+ 	if err := c.normalize(); err != nil {
+ 		return nil, err
+ 	}
+ 	return c, nil
+ }
+ 
+-func applyEnv(c *Config) {
++func applyEnv(c *Config) error {
+ 	if v := os.Getenv("WB2A_LISTEN"); v != "" {
+ 		c.Listen = v
+ 	}
+@@ -425,9 +426,11 @@ func applyEnv(c *Config) {
+ 		c.Upstream.DeviceHeaders = v
+ 	}
+ 	if v := strings.TrimSpace(os.Getenv("WB2A_INFERENCE_DIRECT")); v != "" {
+-		if b, err := strconv.ParseBool(v); err == nil {
+-			c.Upstream.InferenceDirect = b
++		b, err := strconv.ParseBool(v)
++		if err != nil {
++			return fmt.Errorf("WB2A_INFERENCE_DIRECT must be a boolean")
+ 		}
++		c.Upstream.InferenceDirect = b
+ 	}
+ 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
+ 		if b, err := strconv.ParseBool(v); err == nil {
+@@ -451,6 +454,7 @@ func applyEnv(c *Config) {
+ 			c.Admin.Enabled = b
+ 		}
+ 	}
++	return nil
+ }
+ 
+ func (c *Config) normalize() error {
+@@ -575,11 +579,17 @@ func (c *Config) normalize() error {
+ 	default:
+ 		return fmt.Errorf("account_routing.strategy: 不支持的值 %q（只能是 round_robin/weighted_round_robin/priority_fill）", c.AccountRouting.Strategy)
+ 	}
+-	c.AccountRoutingAffinity = c.AccountRouting.Affinity == nil || *c.AccountRouting.Affinity
+-	if c.AccountRouting.AffinityTTLSeconds < 0 || c.AccountRouting.AffinityTTLSeconds > 86400 {
+-		return fmt.Errorf("account_routing.affinity_ttl_seconds: 需在 0~86400 之间")
++	c.AccountRoutingAffinity = c.SessionSticky.Enabled && (c.AccountRouting.Affinity == nil || *c.AccountRouting.Affinity)
++	c.AccountRoutingTTL = c.SessionTTL
++	if c.AccountRoutingTTL <= 0 {
++		c.AccountRoutingTTL = 30 * time.Minute // legacy session.New default
++	}
++	if ttl := c.AccountRouting.AffinityTTLSeconds; ttl != nil {
++		if *ttl < 0 || *ttl > 86400 {
++			return fmt.Errorf("account_routing.affinity_ttl_seconds: 需在 0~86400 之间")
++		}
++		c.AccountRoutingTTL = time.Duration(*ttl) * time.Second
+ 	}
+-	c.AccountRoutingTTL = time.Duration(c.AccountRouting.AffinityTTLSeconds) * time.Second
+ 	switch strings.ToLower(strings.TrimSpace(c.AccountRouting.Failover)) {
+ 	case "", "tier_fallback":
+ 		c.AccountRoutingFailover = "tier_fallback"
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 44b5c5220d3a77ae492036cadd6e6b96f7cbffa9..265f337f4159b0a0db119b1a740274c0c6ba8944 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -107,9 +107,6 @@ func main() {
+ 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
+ 	p.SetExpiryPolicy(cfg.ExpiringSoonDur, cfg.Pool.ExpiringFirst)
+ 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+-	stopSingleWatch := startSingleAccountConfig(*cfgPath, cfg, p, 2*time.Second)
+-	defer stopSingleWatch()
+-	p.SetAccountRouting(cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
+ 
+ 	// 会话粘性路由（可配关闭）。
+ 	var sessRouter *session.Router
+@@ -118,7 +115,7 @@ func main() {
+ 		redisMode = "upstash"
+ 	}
+ 	var handlerPtr atomic.Pointer[server.Handler]
+-	if cfg.SessionSticky.Enabled {
++	if cfg.SessionSticky.Enabled || *cfgPath != "" {
+ 		sessRouter = session.New(session.Config{
+ 			TTL:        cfg.SessionTTL,
+ 			GCInterval: cfg.SessionGCInterval,
+@@ -158,8 +155,9 @@ func main() {
+ 				return p.WeightedPickAmongRealm(candidates, bare, realm)
+ 			},
+ 		})
+-		sessRouter.SetPolicy(cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL)
+-		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
++		if cfg.AccountRoutingAffinity && cfg.AccountRoutingTTL > 0 {
++			sessRouter.LoadFromStore()
++		}
+ 		sessRouter.StartGC()
+ 		defer sessRouter.StopGC()
+ 	}
+@@ -169,12 +167,8 @@ func main() {
+ 		}
+ 		return 0
+ 	}
+-	if *cfgPath != "" {
+-		// 出口线路表与账号路由网关策略随 config.json 热重载（面板保存后约 5 秒生效）。
+-		stopProxyWatch := make(chan struct{})
+-		defer close(stopProxyWatch)
+-		go watchProxyConfig(*cfgPath, stopProxyWatch, p, sessRouter, nil)
+-	}
++	stopRoutingWatch := startRoutingConfig(*cfgPath, cfg, p, sessRouter, 2*time.Second)
++	defer stopRoutingWatch()
+ 
+ 	up := upstream.New()
+ 	up.RefreshPaused = p.RiskPaused
+diff --git a/cmd/server/proxy_reload.go b/cmd/server/proxy_reload.go
+index b59a8c0e3e56e075070d44e70e37b1098923b078..0a2c79f6db70a6585a2ce536cda04e6de48da55f 100644
+--- a/cmd/server/proxy_reload.go
++++ b/cmd/server/proxy_reload.go
+@@ -8,85 +8,39 @@ package main
+ // （不静默直连），而错误路径几乎不留日志。重启容器能解决，但每改一次线路都要求
+ // 用户记得重启，不该是配置的默认成本。
+ //
+-// 这里与 sanitize_reload.go 同一套做法：轮询 config.json 的 mtime+size，变了就
+-// 重新 Load 并整体替换线路表（ConfigureProxies 幂等，并会清空按线路缓存的连接池，
+-// 地址改了不会复用旧代理连接）。解析失败只记 WARN、保留旧表——一次手误不能把
+-// 正在服务的出口打空。
++// 与固定名册共用内容指纹轮询。每次只读取、验证一次配置，避免一次重载读取
++// 到两个版本的内容，或漏掉同大小且保留时间戳的原子替换。
+ 
+ import (
+ 	"log"
+-	"os"
+-	"time"
+ 
+ 	"workbuddy2api/internal/pool"
+ 	"workbuddy2api/internal/session"
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+-// proxyWatchInterval 线路表轮询间隔：面板保存后最多这么久生效。与 auths 热加载
+-// （5s）同量级；这段时间旧表仍在服务，不会因为等待热加载而中断在途请求。
+-const proxyWatchInterval = 5 * time.Second
+-
+ // reloadProxyConfig 读一次配置并注入线路表；返回是否成功。
+ func reloadProxyConfig(path string) bool {
+ 	cfg, err := Load(path)
+ 	if err != nil {
+-		log.Printf("WARN: 出口线路表热重载跳过（配置读取失败）：%v", err)
++		log.Print("WARN: 出口线路表热重载跳过，保留当前配置")
+ 		return false
+ 	}
+-	upstream.ConfigureProxies(cfg.Proxies)
+-	upstream.ConfigureInferenceDirect(cfg.Upstream.InferenceDirect)
+-	names := upstream.RouteNames()
+-	if len(names) > 0 {
+-		log.Printf("出口线路表已热重载：%d 条（%v）", len(names), names)
+-	} else {
+-		log.Printf("出口线路表已热重载：未配置线路（config.json 的 proxies 段）")
+-	}
++	applyProxyRoutes(cfg)
+ 	return true
+ }
+ 
+-// watchProxyConfig 后台轮询配置文件；stop 关闭时退出。
+-func watchProxyConfig(path string, stop <-chan struct{}, p *pool.Pool, sess *session.Router, _ *upstream.Client) {
+-	if path == "" {
+-		return
+-	}
+-	stamp := func() (int64, int64) {
+-		st, err := os.Stat(path)
+-		if err != nil {
+-			return 0, 0
+-		}
+-		return st.ModTime().UnixNano(), st.Size()
+-	}
+-	lastMod, lastSize := stamp()
+-	ticker := time.NewTicker(proxyWatchInterval)
+-	defer ticker.Stop()
+-	for {
+-		select {
+-		case <-stop:
+-			return
+-		case <-ticker.C:
+-			mod, size := stamp()
+-			if mod == 0 {
+-				continue // 原子替换的间隙：下轮再看
+-			}
+-			if mod == lastMod && size == lastSize {
+-				continue
+-			}
+-			if reloadProxyConfig(path) {
+-				if cfg, err := Load(path); err == nil {
+-					applyAccountRouting(cfg, p, sess)
+-				}
+-				lastMod, lastSize = mod, size
+-			}
+-		}
+-	}
++func applyProxyRoutes(cfg *Config) {
++	upstream.ConfigureProxies(cfg.Proxies)
++	upstream.ConfigureInferenceDirect(cfg.Upstream.InferenceDirect)
++	log.Printf("出口线路已更新，共 %d 条，推理直连=%t", len(upstream.RouteNames()), cfg.Upstream.InferenceDirect)
+ }
+ 
+ // applyAccountRouting injects the account routing strategy/affinity policy from
+ // config.json into the pool and session router (hot reloaded with the file).
+ func applyAccountRouting(cfg *Config, p *pool.Pool, sess *session.Router) {
+ 	if p != nil {
+-		p.SetAccountRouting(cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
++		p.SetDispatchPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit, cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
+ 	}
+ 	if sess != nil {
+ 		sess.SetPolicy(cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL)
+diff --git a/cmd/server/routing_reload_test.go b/cmd/server/routing_reload_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d999c23a29a9466c806240082d7048137a07495a
+--- /dev/null
++++ b/cmd/server/routing_reload_test.go
+@@ -0,0 +1,78 @@
++package main
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestRoutingReloadSingleSnapshot(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	t.Setenv("WB2A_INFERENCE_DIRECT", "")
++	t.Cleanup(func() { upstream.ConfigureProxies(nil); upstream.ConfigureInferenceDirect(false) })
++	p := pool.New("")
++	defer p.Close()
++	router := session.New(session.Config{})
++	watch := singleAccountWatch{sess: router}
++	path := filepath.Join(t.TempDir(), "config.json")
++	// writeSingleAccountConfig atomically replaces the file and restores
++	// the same modification time. The two valid files have equal size.
++	const first = `{"pool":{"active_account_limit":2},"proxies":{"a":"http://127.0.0.1:1101"},"upstream":{"inference_direct":true },"account_routing":{"strategy":"round_robin","failover":"fail_closed","affinity":false,"affinity_ttl_seconds":45}}`
++	const next = `{"pool":{"active_account_limit":3},"proxies":{"b":"http://127.0.0.1:1102"},"upstream":{"inference_direct":false},"account_routing":{"strategy":"round_robin","failover":"fail_closed","affinity":true ,"affinity_ttl_seconds":72}}`
++	if len(first) != len(next) {
++		t.Fatal("invalid fixture")
++	}
++	check := func(doc, name string, limit int, direct bool, seconds int) {
++		t.Helper()
++		writeSingleAccountConfig(t, path, doc)
++		watch.poll(path, p)
++		names := upstream.RouteNames()
++		strategy, failover := p.AccountRouting()
++		enabled, ttl := router.Policy()
++		if p.ActiveStatus().Limit != limit || upstream.InferenceDirectEnabled() != direct ||
++			len(names) != 1 || names[0] != name || strategy != "round_robin" || failover != "fail_closed" ||
++			enabled == direct || ttl != time.Duration(seconds)*time.Second {
++			t.Fatalf("inconsistent state: %+v direct=%t names=%v routing=%s/%s affinity=%t ttl=%v", p.ActiveStatus(), upstream.InferenceDirectEnabled(), names, strategy, failover, enabled, ttl)
++		}
++	}
++	check(first, "a", 2, true, 45)
++	check(next, "b", 3, false, 72)
++	for _, bad := range []string{
++		`{"pool":{"active_account_limit":1},"upstream":{"inference_direct":true},"account_routing":{"strategy":"bad"}}`,
++		`{"upstream":{"inference_direct":false,"inference_direct":true}}`,
++		`{"upstream":{"inference_direct":null}}`,
++		`{"account_routing":{"affinity_ttl_seconds":86401}}`,
++	} {
++		check(bad, "b", 3, false, 72)
++	}
++	check(first, "a", 2, true, 45)
++}
++
++func TestMalformedInferenceOverrideCannotEnableDirect(t *testing.T) {
++	t.Setenv("WB2A_INFERENCE_DIRECT", "fasle")
++	if _, err := decodeConfig([]byte(`{"upstream":{"inference_direct":true}}`)); err == nil {
++		t.Fatal("a malformed override silently kept direct dispatch enabled")
++	}
++}
++
++func TestRoutingLegacyStickyDefaults(t *testing.T) {
++	for _, tc := range []struct {
++		doc     string
++		enabled bool
++		ttl     time.Duration
++	}{
++		{`{}`, true, 30 * time.Minute},
++		{`{"session_sticky":{"ttl":"1h"},"account_routing":{"strategy":"round_robin"}}`, true, time.Hour},
++		{`{"session_sticky":{"enabled":false},"account_routing":{"affinity":true,"affinity_ttl_seconds":30}}`, false, 30 * time.Second},
++		{`{"session_sticky":{"ttl":"1h"},"account_routing":{"affinity_ttl_seconds":0}}`, true, 0},
++	} {
++		cfg, err := decodeConfig([]byte(tc.doc))
++		if err != nil || cfg.AccountRoutingAffinity != tc.enabled || cfg.AccountRoutingTTL != tc.ttl {
++			t.Errorf("sticky policy for %s expected %v/%v, err=%v", tc.doc, tc.enabled, tc.ttl, err)
++		}
++	}
++}
+diff --git a/cmd/server/single_account_reload.go b/cmd/server/single_account_reload.go
+index ac982143d4cb892260c99f3a6d3da84205dac0df..46359c8fc5ee779718ce7535208ec9803502f86c 100644
+--- a/cmd/server/single_account_reload.go
++++ b/cmd/server/single_account_reload.go
+@@ -10,6 +10,7 @@ import (
+ 	"time"
+ 
+ 	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/session"
+ )
+ 
+ // encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。
+@@ -17,7 +18,7 @@ type poolFlag struct{ seen bool }
+ 
+ func (k *poolFlag) UnmarshalJSON(b []byte) error {
+ 	if k.seen || (string(b) != "true" && string(b) != "false") {
+-		return errors.New("pool.single_account 和 pool.expiring_first 各只能出现一次，且必须为布尔值")
++		return errors.New("pool.single_account、pool.expiring_first 和 upstream.inference_direct 各只能出现一次，且必须为布尔值")
+ 	}
+ 	k.seen = true
+ 	return nil
+@@ -41,21 +42,29 @@ func validatePoolFlags(raw []byte) error {
+ 		ExpiringFirst      poolFlag  `json:"expiring_first"`
+ 	}
+ 	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
++	type upstreamFields struct {
++		InferenceDirect poolFlag `json:"inference_direct"`
++	}
+ 	doc := &struct {
+-		Pool *fields `json:"pool"`
+-	}{Pool: &fields{}}
++		Pool     *fields         `json:"pool"`
++		Upstream *upstreamFields `json:"upstream"`
++	}{Pool: &fields{}, Upstream: &upstreamFields{}}
+ 	if err := json.Unmarshal(raw, &doc); err != nil {
+ 		return err
+ 	}
+-	if doc == nil || doc.Pool == nil {
+-		return errors.New("配置文件和 pool 必须是 JSON 对象")
++	if doc == nil || doc.Pool == nil || doc.Upstream == nil {
++		return errors.New("配置文件、pool 和 upstream 必须是 JSON 对象")
+ 	}
+ 	return nil
+ }
+ 
+-// 启动时先应用开关，再创建会话路由。退出时保证监听已结束，才允许关闭账号池。
++// 退出时保证监听已结束，才允许关闭账号池。
+ func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval time.Duration) func() {
+-	p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
++	return startRoutingConfig(path, cfg, p, nil, interval)
++}
++
++func startRoutingConfig(path string, cfg *Config, p *pool.Pool, sess *session.Router, interval time.Duration) func() {
++	applyAccountRouting(cfg, p, sess)
+ 	if path == "" {
+ 		return func() {}
+ 	}
+@@ -64,7 +73,7 @@ func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval t
+ 		defer close(done)
+ 		ticker := time.NewTicker(interval)
+ 		defer ticker.Stop()
+-		var watch singleAccountWatch
++		watch := singleAccountWatch{sess: sess}
+ 		for {
+ 			select {
+ 			case <-stop:
+@@ -81,11 +90,12 @@ func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval t
+ }
+ 
+ type singleAccountWatch struct {
++	sess   *session.Router
+ 	last   [sha256.Size]byte
+ 	warned bool
+ }
+ 
+-// 只更新接单规则。面板可能原子替换同大小、同修改时间的配置。
++// 面板可能原子替换同大小、同修改时间的配置。
+ // 首次轮询也核对内容，涵盖启动读取到监听就绪之间的写入。
+ func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
+ 	raw, err := os.ReadFile(path)
+@@ -106,7 +116,6 @@ func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
+ 		return
+ 	}
+ 	w.last, w.warned = sum, false
+-	if p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit) {
+-		log.Printf("接单设置已热加载 pool.single_account=%t pool.active_account_limit=%d", cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
+-	}
++	applyProxyRoutes(cfg)
++	applyAccountRouting(cfg, p, w.sess)
+ }
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index fe7afaf9a4cfd8744eb80a2921d7e709c74c8877..fa708706ef14ef238e5919f41e2dab140897005b 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -10,6 +10,7 @@ import (
+ 	"math"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -153,30 +154,14 @@ func (p *authPriority) UnmarshalJSON(raw []byte) error {
+ 		return nil
+ 	}
+ 	text = strings.TrimSpace(text)
+-	if text == "" {
+-		*p = 0
+-		return nil
+-	}
+-	sign := 1
+-	if text[0] == '+' || text[0] == '-' {
+-		if text[0] == '-' {
+-			sign = -1
+-		}
+-		text = text[1:]
+-	}
+-	if text == "" {
+-		*p = 0
+-		return nil
+-	}
+-	n = 0
+-	for _, ch := range text {
+-		if ch < '0' || ch > '9' {
+-			*p = 0
+-			return nil
++	*p = 0
++	// MaxInt64 has 19 decimal digits, plus one optional sign. Atoi also
++	// checks the platform int range. Never let a malformed value wrap.
++	if len(text) <= 20 {
++		if value, err := strconv.Atoi(text); err == nil {
++			*p = authPriority(value)
+ 		}
+-		n = n*10 + int(ch-'0')
+ 	}
+-	*p = authPriority(sign * n)
+ 	return nil
+ }
+ 
+diff --git a/internal/auth/priority_overflow_test.go b/internal/auth/priority_overflow_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a6a25942bcb529d0825df053d02031fec40cccb
+--- /dev/null
++++ b/internal/auth/priority_overflow_test.go
+@@ -0,0 +1,28 @@
++package auth
++
++import (
++	"encoding/json"
++	"math"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++func TestPriorityStringOverflow(t *testing.T) {
++	for _, tc := range []struct {
++		raw  string
++		want int
++	}{
++		{"  +10 ", 10}, {"-1000", MinPriority}, {"1000", MaxPriority},
++		{strconv.Itoa(math.MaxInt), math.MaxInt}, {strconv.Itoa(math.MinInt), math.MinInt},
++		{"9223372036854775808", 0}, {"-9223372036854775809", 0}, {"18446744073709551617", 0},
++		{strings.Repeat("9", 4096), 0}, {strings.Repeat("0", 4096) + "1", 0},
++		{"+", 0}, {"1.25", 0}, {"0x10", 0},
++	} {
++		p := authPriority(77)
++		raw, _ := json.Marshal(tc.raw)
++		if err := json.Unmarshal(raw, &p); err != nil || int(p) != tc.want {
++			t.Errorf("priority length=%d: got %d want %d, err=%v", len(tc.raw), p, tc.want, err)
++		}
++	}
++}
+diff --git a/internal/pool/active_accounts.go b/internal/pool/active_accounts.go
+index aea8357af313ef9a59441d311b4b6d100e574af0..541647c135b6b741797530d9ab32faa09caadc91 100644
+--- a/internal/pool/active_accounts.go
++++ b/internal/pool/active_accounts.go
+@@ -196,7 +196,12 @@ func (p *Pool) growActiveLocked(selected *entry, candidates []*entry) {
+ 	}
+ 	add(selected)
+ 	if len(members) < p.activeLimit {
+-		slices.SortFunc(candidates, func(a, b *entry) int { return strings.Compare(a.a.UID, b.a.UID) })
++		slices.SortFunc(candidates, func(a, b *entry) int {
++			if d := b.a.PickPriority() - a.a.PickPriority(); d != 0 {
++				return d
++			}
++			return strings.Compare(a.a.UID, b.a.UID)
++		})
+ 		for _, e := range candidates {
+ 			if len(members) >= p.activeLimit {
+ 				break
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index 59d12f90f2ae48531a97e82261a75a9213786f43..fd3e3f2aaa87aadaba007fa9447be084fafc417f 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -41,11 +41,15 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 	}
+ 	var wait time.Duration
+ 	var mayRecoverSooner bool
++	var top int
++	if p.accountFailover == "fail_closed" {
++		top = p.configuredTopPriorityLocked(realm)
++	}
+ 	for _, e := range p.byUID {
+ 		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+-		if !p.permitsLocked(e) {
++		if !p.permitsLocked(e) || (p.accountFailover == "fail_closed" && e.a.PickPriority() < top) {
+ 			continue
+ 		}
+ 		r, d := p.entryWaitLocked(e, model, now)
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 62ca700885114e3801f6e8f348d6309856b3fe4d..5b4a504b48f0e089375ac2d58226faa2fa2ca802 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -385,7 +385,7 @@ func (p *Pool) cooldownSoftRateLocked(e *entry, base time.Duration, resetAt time
+ 	until := resetAt
+ 	if !resetAt.After(now) {
+ 		// A late/stale timestamp never shortens an existing wait.
+-		if (now.Before(e.until) && !e.creditCooling(now)) || e.rateLimit.active(now) != nil {
++		if e.serviceRateLimited(now) || (!serviceRateReason(reason) && now.Before(e.until) && !e.creditCooling(now)) {
+ 			return
+ 		}
+ 		until = now.Add(p.softDurationLocked(base, e.softStreak+1))
+@@ -397,7 +397,9 @@ func (p *Pool) cooldownSoftRateLocked(e *entry, base time.Duration, resetAt time
+ 	if e.rateLimit != nil && !until.After(e.rateLimit.Until) {
+ 		return
+ 	}
+-	if resetAt.After(now) || p.fixedAccountsLocked() || e.creditCooling(now) || e.disabled {
++	// A concurrent local 404 or a balance update may replace e.until, but may
++	// never remove the independent service hold, even without a reset clock.
++	if resetAt.After(now) || serviceRateReason(reason) || p.fixedAccountsLocked() || e.creditCooling(now) || e.disabled {
+ 		e.rateLimit = &accountRateLimit{Until: until, Reason: reason}
+ 	}
+ 	if !e.disabled && !e.creditCooling(now) && until.After(e.until) {
+@@ -507,26 +509,16 @@ func (p *Pool) softRateMaxOr() time.Duration {
+ }
+ 
+ // softDurationLocked 按连续软冷却次数把基数 d 指数放大：d << (streak-1)，封顶 softRateMax。
+-// softRateMax 未注入（<=0）时按 defaultSoftRateMax 算。streak<=1 时原样返回 d。
++// 包括第一次等待在内，先按上限检查，再移位以免溢出成较小的正值。
+ // 左移位数受 softStreakShiftMax 限制，避免 streak 极大时移位溢出。
+ // 调用方必须已持有 p.mu。
+ func (p *Pool) softDurationLocked(d time.Duration, streak int) time.Duration {
+-	if streak <= 1 {
+-		return d
+-	}
+-	shift := streak - 1
+-	if shift > softStreakShiftMax {
+-		shift = softStreakShiftMax
+-	}
+-	d <<= shift
+-	max := p.softRateMax
+-	if max <= 0 {
+-		max = defaultSoftRateMax
+-	}
+-	if d > max || d <= 0 { // d<=0：左移溢出成负数/零，同样按封顶兜底
+-		d = max
++	cap := p.softRateMaxOr()
++	shift := min(max(streak, 1)-1, softStreakShiftMax)
++	if d <= 0 || d > cap>>shift {
++		return cap
+ 	}
+-	return d
++	return d << shift
+ }
+ 
+ // recordBreakerFailureLocked 累计一次熔断失败；达到阈值则按指数退避熔断。
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index d87b33231beb38b2a4ab72bb2b4812a7a30e216c..5e7d97b682195aee9294a96a338a1451a317fd80 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -259,7 +259,7 @@ func (e *entry) healthy(now time.Time) bool {
+ // 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
+ func (e *entry) dispatchAllowed(now time.Time, model string) bool {
+ 	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.refreshRiskActive(now) &&
+-		!e.creditCooling(now) && e.rateLimit.active(now) == nil && !e.serviceRateLimited(now) &&
++		!e.creditCooling(now) && !e.serviceRateLimited(now) &&
+ 		!e.modelCooled(now, model)
+ }
+ 
+@@ -276,11 +276,15 @@ func (e *entry) serviceRateLimited(now time.Time) bool {
+ 	// 只认 CooldownSoftRate 写入的限流 reason（"429 rate limit" / "429 rate limit
+ 	// (retry-after)" / "waf 403 block (retry-after)"）；普通 Cooldown(CoolSoft, "x")
+ 	// 和旧测试的 "429" 仍按本地退避允许兜底。
+-	switch e.reason {
++	return serviceRateReason(e.reason)
++}
++
++func serviceRateReason(reason string) bool {
++	switch reason {
+ 	case "429 rate limit", "429 rate limit (retry-after)", "waf 403 block", "waf 403 block (retry-after)":
+ 		return true
+ 	}
+-	return strings.HasPrefix(e.reason, "429 rate limit (")
++	return strings.HasPrefix(reason, "429 rate limit (")
+ }
+ 
+ // modelCooled 报告账号对指定 model 是否正处 6004 模型级冷却（该模型的独立冷却未过期）。
+@@ -625,7 +629,7 @@ func (mc modelCooldown) active(now time.Time) bool {
+ // carry an active 11102/11158 block (Reason/Hits) while preserving the 6004
+ // deadline in RateUntil; pure 6004 entries have Reason/RateBackoff and deadline.
+ func (mc modelCooldown) rateActive(now time.Time) bool {
+-	if mc.RateUntil.After(now) {
++	if mc.ResetAt.After(now) || mc.RateUntil.After(now) {
+ 		return true
+ 	}
+ 	return strings.HasPrefix(mc.Reason, "6004") && mc.active(now)
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index 6426c2dc4e1959e88132c0099d91a82f9c5f6784..17fda26d03e82a7f155a3b16a7b6ad4f0dd84edb 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -214,16 +214,19 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 			return nil
+ 		}
+ 	}
+-	// 网关策略：轮询 / 优先填满。加权轮询（默认）继续走下方三因子加权随机。
+-	if p.accountStrategy == "round_robin" && len(ws) > 0 {
+-		e := p.pickRoundRobinLocked(ws, realm, reqModel, now)
++	// 每种策略都须在同一把锁内登记活跃名册，再交给 Lease 校验。
++	finish := func(e *entry) *auth.Auth {
+ 		p.logExploreLocked(explored, reqModel, realm, e)
++		if grow {
++			p.growActiveLocked(e, roster)
++		}
+ 		return p.finishPickLocked(e, now)
+ 	}
+-	if p.accountStrategy == "priority_fill" && len(ws) > 0 {
+-		e := p.pickPriorityFillLocked(ws, now)
+-		p.logExploreLocked(explored, reqModel, realm, e)
+-		return p.finishPickLocked(e, now)
++	switch p.accountStrategy {
++	case "round_robin":
++		return finish(p.pickRoundRobinLocked(ws, realm, reqModel, now))
++	case "priority_fill":
++		return finish(p.pickPriorityFillLocked(ws, now))
+ 	}
+ 	// 等权重洗牌：仅当存在权重并列（epsilon 比较，防浮点微差让洗牌静默失效）且
+ 	// 候选数超过 top5 时，才对 ws 做 Fisher-Yates 洗牌（且**不消耗 p.randInt64N
+@@ -298,11 +301,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	} else if e == nil {
+ 		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集，权重直接用预计算值
+ 	}
+-	p.logExploreLocked(explored, reqModel, realm, e)
+-	if grow {
+-		p.growActiveLocked(e, roster)
+-	}
+-	return p.finishPickLocked(e, now)
++	return finish(e)
+ }
+ 
+ // logExploreLocked 在探索改道选中号确定后打一条可观测事件（见 costExplore 注释）。
+@@ -344,13 +343,19 @@ func (p *Pool) pickRoundRobinLocked(ws []weighted, realm, model string, now time
+ 		// 全部刚用过：取窗口内 lastUsed 最旧者，保持轮询顺序推进。
+ 		idx := cursor
+ 		for i := 1; i < len(ordered); i++ {
+-			if ordered[(cursor+i)%len(ordered)].e.lastUsed.Before(ordered[idx].e.lastUsed) {
++			if ordered[(cursor+i)%len(ordered)].e.usedSeq < ordered[idx].e.usedSeq {
+ 				idx = (cursor + i) % len(ordered)
+ 			}
+ 		}
+ 		chosen = ordered[idx].e
+ 		cursor = (idx + 1) % len(ordered)
+ 	}
++	// 模型名来自请求，过多不同名称不能让进程永久保留无界的游标。
++	if len(p.rrCursor) >= 4096 {
++		if _, known := p.rrCursor[key]; !known {
++			clear(p.rrCursor)
++		}
++	}
+ 	p.rrCursor[key] = cursor
+ 	return chosen
+ }
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 9c5b911dc1c2a6032aeaf08978a64003cd7feb02..40a288fba0aa9d4825b589c5c2ba994da9ad9507 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -238,6 +238,19 @@ func (p *Pool) SetDegrade(threshold int, cooldown, cooldownMax time.Duration) {
+ func (p *Pool) SetAccountRouting(strategy, failover string) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
++	p.setAccountRoutingLocked(strategy, failover)
++}
++
++// SetDispatchPolicy updates membership and priority under one lock so no
++// request sees new membership under the previous failover policy.
++func (p *Pool) SetDispatchPolicy(single bool, limit int, strategy, failover string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.setAccountPolicyLocked(single, limit)
++	p.setAccountRoutingLocked(strategy, failover)
++}
++
++func (p *Pool) setAccountRoutingLocked(strategy, failover string) {
+ 	switch strategy {
+ 	case "round_robin", "weighted_round_robin", "priority_fill":
+ 		p.accountStrategy = strategy
+diff --git a/internal/pool/pool_test.go b/internal/pool/pool_test.go
+index 9458ba19f32dbe92a4fba2a0e257fcb2659cecca..4ccd9a6e269bc8a1b3f4e5d5d3a226aa9d876aae 100644
+--- a/internal/pool/pool_test.go
++++ b/internal/pool/pool_test.go
+@@ -906,6 +906,7 @@ func (p *Pool) forceSoftExpired(uid string) {
+ 	defer p.mu.Unlock()
+ 	if e, ok := p.byUID[uid]; ok {
+ 		e.until = time.Time{}
++		e.rateLimit = nil
+ 	}
+ }
+ 
+diff --git a/internal/pool/routing_guard_test.go b/internal/pool/routing_guard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..babad817b844116c0b3f4854010e17ad637e969b
+--- /dev/null
++++ b/internal/pool/routing_guard_test.go
+@@ -0,0 +1,147 @@
++package pool
++
++import (
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRoutingHonorsActiveRoster(t *testing.T) {
++	for _, strategy := range []string{"round_robin", "priority_fill", "weighted_round_robin"} {
++		t.Run(strategy, func(t *testing.T) {
++			p := New("")
++			defer p.Close()
++			p.SetAccountPolicy(false, 2)
++			p.SetAccountRouting(strategy, "tier_fallback")
++			a := &auth.Auth{UID: "first", Priority: 8}
++			b := &auth.Auth{UID: "second", Priority: 7}
++			p.Add(a)
++			p.Add(b)
++			got := p.PickExcludingForRealm(nil, "m", "cn")
++			if got != a || p.ActiveStatus().CN != 2 {
++				t.Fatalf("first selection must commit both seats, got %p, roster %+v", got, p.ActiveStatus())
++			}
++			release := p.Lease(got)
++			if release == nil || !p.CanDispatch(got, "m") {
++				t.Fatal("selected account did not acquire its seat")
++			}
++			release()
++			p.Add(&auth.Auth{UID: "standby", Priority: 99})
++			if p.PickByUIDForModelRealm(a.UID, "m", "cn") != a {
++				t.Fatal("a standby displaced an active sticky account")
++			}
++			p.CooldownSoftForModel(a.UID, time.Minute, time.Time{}, "m", "6004 model rate limit")
++			if p.PickExcludingForRealm(nil, "m", "cn") != b {
++				t.Fatal("must only dispatch to another current member")
++			}
++		})
++	}
++}
++
++func TestFailClosedReportsAndBindsOnlyConfiguredTier(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetAccountRouting("round_robin", "fail_closed")
++	p.Add(&auth.Auth{UID: "primary", Priority: 9})
++	p.Add(&auth.Auth{UID: "backup"})
++	p.CooldownSoftForModel("primary", time.Minute, time.Time{}, "m", "6004 model rate limit")
++	if p.PickExcludingForRealm(nil, "m", "cn") != nil {
++		t.Fatal("fail_closed leaked a backup")
++	}
++	if reason, wait := p.Unavailability("cn", "m"); reason != "model_cooling" || wait <= 0 {
++		t.Errorf("wrong cause or missing wait %q %s", reason, wait)
++	}
++	if got := p.AvailableUIDsForModelRealm("m", "cn"); len(got) > 0 {
++		t.Errorf("lower tier exposed to session fallback %q", got)
++	}
++}
++
++func TestFailClosedRechecksDuringPreflight(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "primary", Priority: 8})
++	secondary := &auth.Auth{UID: "backup"}
++	p.Add(secondary)
++	p.CooldownSoftRate("primary", time.Minute, time.Time{}, "429 rate limit")
++	if p.Pick("m") != secondary || !p.CanDispatch(secondary, "m") {
++		t.Fatal("fixture did not select secondary")
++	}
++	p.SetDispatchPolicy(false, 0, "round_robin", "fail_closed")
++	if p.CanDispatch(secondary, "m") || p.ServableNow() || p.ServableForRealm("cn") {
++		t.Fatal("secondary still routable after fail_closed reload")
++	}
++}
++
++func TestAccountRateCannotBeLostToConcurrentLocalCooldown(t *testing.T) {
++	for _, before := range []bool{true, false} {
++		p := New("")
++		a := &auth.Auth{UID: "limited"}
++		p.Add(a)
++		local := func() { p.Cooldown(a.UID, CoolSoft, time.Hour, "upstream 404") }
++		if before {
++			local()
++		}
++		p.CooldownSoftRate(a.UID, time.Minute, time.Time{}, "429 rate limit")
++		if !before {
++			local()
++		}
++		if p.CanDispatch(a, "m") || p.Pick("m") != nil {
++			t.Errorf("service 429 lost to local cooldown (local first=%v)", before)
++		}
++		p.Close()
++	}
++}
++
++func TestBackoffCapDoesNotShortenServerWait(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Minute)
++	p.Add(&auth.Auth{UID: "limited"})
++	p.CooldownSoftForModel("limited", time.Hour, time.Time{}, "m", "6004 model rate limit")
++	mc := p.byUID["limited"].modelCooldowns["m"]
++	if d := time.Until(mc.Until); d <= 0 || d > time.Minute {
++		t.Fatalf("first local wait outside cap: %s", d)
++	}
++	reset := time.Now().Add(time.Hour)
++	p.CooldownSoftForModel("limited", time.Minute, reset, "m", "6004 model rate limit")
++	mc = p.byUID["limited"].modelCooldowns["m"]
++	if !mc.rateActive(reset.Add(-time.Second)) || !mc.active(reset.Add(-time.Second)) {
++		t.Fatal("server deadline must survive the local wait cap")
++	}
++}
++
++func TestInterruptedChargeDoesNotClearModelLimit(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "limited"})
++	p.SetCredits("limited", 100)
++	p.CooldownSoftForModel("limited", time.Minute, time.Time{}, "m", "6004 model rate limit")
++	p.NoteInterruptedCost("limited", "m", 2)
++	e := p.byUID["limited"]
++	if e.credits != 98 || e.modelCooldowns["m"].RateStreak != 1 || len(e.modelCost) != 0 {
++		t.Fatal("an interrupted stream must debit once without success or cost samples")
++	}
++	p.NoteModelSuccess("limited", "m")
++	if e.modelCooldowns["m"].RateStreak != 0 || !e.modelCooldowns["m"].active(time.Now()) {
++		t.Fatal("concurrent success may reset the counter only")
++	}
++}
++
++func TestMixedModelCooldownRetainsReset(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "limited"})
++	p.BlockModelBackoff("limited", "m", "11102 model not available")
++	reset := time.Now().Add(15 * time.Minute)
++	p.CooldownSoftForModel("limited", time.Minute, reset, "m", "6004 model rate limit")
++	p.CooldownSoftForModel("limited", time.Minute, time.Time{}, "m", "6004 model rate limit")
++	mc := p.byUID["limited"].modelCooldowns["m"]
++	if mc.RateStreak != 0 || mc.RateBackoff {
++		t.Errorf("concurrent response started local backoff despite reset: %+v", mc)
++	}
++	p.BlockModelClear("limited", "m")
++	if p.Pick("m") != nil || p.Pick("different") == nil {
++		t.Fatal("reset must affect precisely the limited model")
++	}
++}
+diff --git a/internal/pool/single_account.go b/internal/pool/single_account.go
+index 5172fc313a28a59ca124572abbfb13c15706be6d..914870e4ed27df0c21b23fc4019b7cf43fdd8fd6 100644
+--- a/internal/pool/single_account.go
++++ b/internal/pool/single_account.go
+@@ -144,7 +144,8 @@ func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
+ 		return false
+ 	}
+ 	e := p.selectedLocked(a.UID, a)
+-	if e == nil {
++	// Policy can change during a remote credit check.
++	if e == nil || (p.accountFailover == "fail_closed" && a.PickPriority() < p.configuredTopPriorityLocked(a.NativeRealm())) {
+ 		return false
+ 	}
+ 	now := time.Now()
+@@ -175,13 +176,22 @@ func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []stri
+ 	if src == nil || src.a != a || src.inFlight.Load() != 1 || !src.healthyForModel(now, model) || src.sessionDeadFails > 0 || src.softStreak > 0 {
+ 		return false
+ 	}
++	top := auth.MinPriority
++	if p.accountFailover == "fail_closed" {
++		top = p.configuredTopPriorityLocked(a.NativeRealm())
++	}
+ 	var next *entry
+ 	for _, e := range p.byUID {
++		if e.a.PickPriority() < top {
++			continue
++		}
+ 		if e.a.NativeRealm() != a.NativeRealm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
+ 			e.sessionDeadFails > 0 || e.softStreak > 0 || !e.healthyForModel(now, model) || e.inFlight.Load() != 0 || !p.creditFloorOKLocked(e) {
+ 			continue
+ 		}
+-		if next == nil || e.credits > next.credits || (e.credits == next.credits && e.a.UID < next.a.UID) {
++		if next == nil || e.a.PickPriority() > next.a.PickPriority() ||
++			(e.a.PickPriority() == next.a.PickPriority() &&
++				(e.credits > next.credits || (e.credits == next.credits && e.a.UID < next.a.UID))) {
+ 			next = e
+ 		}
+ 	}
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 83fee5454e3b30c014acc6801721bf9585fee2f5..2db8d17a24dfec933c8121c8ed0e3628d4a6d6dd 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -362,11 +362,11 @@ func (p *Pool) ModelCost(uid, model string) (per1k float64, ok bool) {
+ // 限免结束事件：此前已累计确认为免费（tier 0）且本次 credit>0 时打一条明确日志
+ // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
+ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int, scope ...ReplyScope) {
+-	p.noteModelCost(uid, model, credit, tokens, true, scope...)
++	p.noteModelCost(uid, model, credit, tokens, chatCost, scope...)
+ }
+ 
+-// resetModelRateStreak 清掉某模型无 reset 6004 退避计数（成功请求无成本样本时用）。
+-func (p *Pool) resetModelRateStreak(uid, model string, scope ...ReplyScope) {
++// NoteModelSuccess 成功响应没有费用样本时也重置连续退避计数，保留未到期的限流。
++func (p *Pool) NoteModelSuccess(uid, model string, scope ...ReplyScope) {
+ 	if uid == "" || model == "" {
+ 		return
+ 	}
+@@ -376,11 +376,14 @@ func (p *Pool) resetModelRateStreak(uid, model string, scope ...ReplyScope) {
+ 	if !ok || !scopeMatches(e, scope) || len(e.modelCooldowns) == 0 {
+ 		return
+ 	}
++	p.resetModelRateStreakLocked(e, model, time.Now())
++}
++
++func (p *Pool) resetModelRateStreakLocked(e *entry, model string, now time.Time) {
+ 	mc, exists := e.modelCooldowns[model]
+ 	if !exists {
+ 		return
+ 	}
+-	now := time.Now()
+ 	if mc.active(now) {
+ 		if mc.RateBackoff && mc.RateStreak > 0 {
+ 			mc.RateStreak = 0
+@@ -402,16 +405,31 @@ func (p *Pool) resetModelRateStreak(uid, model string, scope ...ReplyScope) {
+ // output_image_tokens），不能套用聊天请求的 2000-token 观测门槛；credit 仍按
+ // 上游回执扣减账号余额，并写入同一份 ModelCosts 台账。
+ func (p *Pool) NoteMediaCost(uid, model string, credit float64, tokens int, scope ...ReplyScope) {
+-	p.noteModelCost(uid, model, credit, tokens, false, scope...)
++	p.noteModelCost(uid, model, credit, tokens, mediaCost, scope...)
+ }
+ 
+-func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chatSample bool, scope ...ReplyScope) {
++// NoteInterruptedCost 流中断前已返回实扣时仍扣余额，不算成功或有效的模型单价样本。
++func (p *Pool) NoteInterruptedCost(uid, model string, credit float64, scope ...ReplyScope) {
++	if credit > 0 {
++		p.noteModelCost(uid, model, credit, 0, interruptedCost, scope...)
++	}
++}
++
++type costSample uint8
++
++const (
++	chatCost costSample = iota
++	mediaCost
++	interruptedCost
++)
++
++func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, sample costSample, scope ...ReplyScope) {
+ 	if uid == "" || model == "" {
+ 		return
+ 	}
+-	if chatSample && tokens <= 0 {
++	if sample == chatCost && tokens <= 0 {
+ 		// 无 token 的成功请求仍是真实成功：至少清掉该模型无 reset 6004 退避计数。
+-		p.resetModelRateStreak(uid, model, scope...)
++		p.NoteModelSuccess(uid, model, scope...)
+ 		return
+ 	}
+ 	if tokens < 0 {
+@@ -453,27 +471,14 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
+ 			e.creditsExpiring -= d
+ 		}
+ 	}
+-	// 该模型实测成功：无 reset 6004 的退避计数清零（下次限流从基数重新开始），
+-	// 但保留活跃冷却的剩余截止（NoteSuccess 不清活跃 6004）；已过期的墓碑可删除。
+-	// 这段清理针对冷却状态而非成本观测，必须先于下面的短聊天门槛执行：短请求
+-	// 也是真实成功，不能因 tokens<2000 而让 RateStreak 跨过成功继续翻倍。
+-	now := time.Now()
+-	if len(e.modelCooldowns) > 0 {
+-		if mc, ok := e.modelCooldowns[model]; ok {
+-			if mc.active(now) {
+-				if mc.RateBackoff && mc.RateStreak > 0 {
+-					mc.RateStreak = 0
+-					e.modelCooldowns[model] = mc
+-				}
+-			} else if mc.RateBackoff || mc.RateStreak > 0 {
+-				delete(e.modelCooldowns, model)
+-				if len(e.modelCooldowns) == 0 {
+-					e.modelCooldowns = nil
+-				}
+-			}
+-		}
++	if sample == interruptedCost {
++		p.dirty.Store(true)
++		return
+ 	}
+-	if chatSample && tokens < modelCostMinTokens {
++	// 成功与成本账本的最小样本长度无关。
++	now := time.Now()
++	p.resetModelRateStreakLocked(e, model, now)
++	if sample == chatCost && tokens < modelCostMinTokens {
+ 		// 观测门槛（issue #491）：短聊天请求只扣余额，不更新成本账本（不创建条目、
+ 		// 不刷新 LastSeen），否则 max_tokens=5 探测会污染排序。
+ 		if credit > 0 {
+@@ -593,11 +598,15 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
+ 	defer p.mu.RUnlock()
+ 	now := time.Now()
+ 	uids := make([]string, 0, len(p.byUID))
++	top := auth.MinPriority
++	if p.accountFailover == "fail_closed" {
++		top = p.configuredTopPriorityLocked(realm)
++	}
+ 	for uid, e := range p.byUID {
+ 		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+-		if !p.permitsLocked(e) || !health(e, now) {
++		if e.a.PickPriority() < top || !p.permitsLocked(e) || !health(e, now) {
+ 			continue
+ 		}
+ 		if p.inFlightFull(e) {
+@@ -683,7 +692,7 @@ func (p *Pool) pickByUIDForModelLocked(e *entry, model, realm string, sticky boo
+ 			if other == e || (realm != "" && other.a.NativeRealm() != realm) {
+ 				continue
+ 			}
+-			if !other.healthyForModel(now, model) || p.inFlightFull(other) ||
++			if !p.permitsLocked(other) || !other.healthyForModel(now, model) || p.inFlightFull(other) ||
+ 				!p.creditFloorOKLocked(other) {
+ 				continue
+ 			}
+@@ -788,11 +797,21 @@ func (p *Pool) servableLocked(realm string) bool {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 	now := time.Now()
++	// /healthz covers both realms. A healthy secondary in one realm cannot
++	// make an unavailable primary there routable under fail_closed.
++	var tops map[string]int
++	if p.accountFailover == "fail_closed" {
++		tops = map[string]int{
++			"cn":     p.configuredTopPriorityLocked("cn"),
++			"global": p.configuredTopPriorityLocked("global"),
++		}
++	}
+ 	for _, e := range p.byUID {
+-		if realm != "" && e.a.NativeRealm() != realm {
++		native := e.a.NativeRealm()
++		if realm != "" && native != realm {
+ 			continue
+ 		}
+-		if p.inFlightFull(e) {
++		if p.inFlightFull(e) || (tops != nil && e.a.PickPriority() < tops[native]) {
+ 			continue
+ 		}
+ 		if p.permitsLocked(e) && e.healthy(now) {
+diff --git a/internal/pool/weightedbind.go b/internal/pool/weightedbind.go
+index fa9bb604fae042edae837543a910b346fee5b13b..8cedddd8f14a752f865217e71969d6818f0d5b03 100644
+--- a/internal/pool/weightedbind.go
++++ b/internal/pool/weightedbind.go
+@@ -51,10 +51,11 @@ func (p *Pool) WeightedPickAmongRealm(candidates []string, model, realm string)
+ 	live := make([]*entry, 0, len(candidates))
+ 	for _, uid := range candidates {
+ 		e, found := p.byUID[uid]
+-		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
++		if !found || (realm != "" && e.a.NativeRealm() != realm) ||
++			!p.permitsLocked(e) || !e.healthyForModel(now, model) || p.inFlightFull(e) {
+ 			continue
+ 		}
+-		if prioritize && (p.inFlightFull(e) || !p.creditFloorOKLocked(e)) {
++		if prioritize && !p.creditFloorOKLocked(e) {
+ 			continue
+ 		}
+ 		live = append(live, e)
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index 8f32ccb0ea6c4b88bfeaae3ba93d078d81f1c785..969c3204da6e93b058da9c6e27cb9eed98bd930c 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -19,6 +19,7 @@ import (
+ // independently, even if the operator configured a very large account pool.
+ type creditChecks struct {
+ 	denied                      int
++	boundCheckFailed            bool
+ 	reason                      string
+ 	elapsed                     time.Duration
+ 	modelWait                   time.Duration
+@@ -33,7 +34,7 @@ const (
+ )
+ 
+ func (c *creditChecks) more(ctx context.Context) bool {
+-	return c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
++	return !c.boundCheckFailed && c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+ }
+ 
+ func (c *creditChecks) reject(reason string) bool {
+@@ -115,6 +116,11 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ 	origin := captureIdentity(a)
+ 	ok, err := h.cfg.Upstream.CheckCreditReserve(probe, a, a.CreditReserve, singleChatModel(body, model))
+ 	c.elapsed += time.Since(start)
++	// A failed bound billing check must not send the same request through
++	// a default exit. A verified low balance remains a local admission result.
++	if err != nil && a.ProxyName != "" {
++		c.boundCheckFailed = true
++	}
+ 	// A rejected credential is not a local balance decision. Stop this
+ 	// request here, before any paid work or another account's preflight.
+ 	var ue *upstream.Error
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index e3f1548ebcd0caae1d3f5bdb972d49c4dddc9776..a93c5f0100573598cdd2352fffc26b84c71ba619 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -783,6 +783,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	inferenceCtx, direct := upstream.PinInferenceRoute(r.Context())
+ 	tried := map[string]bool{}
+ 	var lastErr error
+ 	var lastTransportFailure bool
+@@ -1055,9 +1056,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		single = single || h.cfg.Pool.FixedAccountsEnabled()
+ 		dispatch := h.cfg.Upstream.ChatStreamContext
+-		ctx := r.Context()
++		ctx := inferenceCtx
+ 		var trace dispatchTrace
+-		if single {
++		// An explicitly selected route is never a hint to try a different
++		// exit. Only the existing pre-connect, named-to-named handoff is safe.
++		fixedRoute := direct || acct.ProxyName != ""
++		if direct {
++			st.line = upstream.DirectRouteName
++		}
++		if single || fixedRoute {
+ 			dispatch = h.cfg.Upstream.ChatStreamOnce
+ 			ctx = trace.watch(ctx)
+ 		}
+@@ -1078,7 +1085,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 上游 client 已打 transport error 日志。
+ 			st.status = http.StatusServiceUnavailable
+ 			lastErr, lastTransportFailure = terr, true
+-			if single && !routeChanged && i+1 < h.cfg.MaxRotate && status == 0 && r.Context().Err() == nil &&
++			if single && !direct && !routeChanged && i+1 < h.cfg.MaxRotate && status == 0 && r.Context().Err() == nil &&
+ 				trace.notConnected(terr) && h.cfg.Pool.ReplaceDisconnected(acct, bareModel, upstream.RouteNames()) {
+ 				routeChanged = true
+ 				realm = acct.NativeRealm()
+@@ -1089,7 +1096,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 			h.cfg.Pool.NoteFailures(acct.UID, origin.scope)
+ 			fail(acct.UID)
+-			if single || !rotateBackoff(i, r.Context()) {
++			if single || fixedRoute || !rotateBackoff(i, r.Context()) {
+ 				break // ctx 取消：终止轮转（传输层错误换号退避，WAF P0-2）
+ 			}
+ 			continue
+@@ -1254,7 +1261,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				h.wafIP.noteWaf(acct.UID)
+ 				break
+ 			}
+-			if single || uerr.StopsReplay() || uerr.Status < 400 || !rotateBackoff(i, r.Context()) {
++			if single || fixedRoute || uerr.StopsReplay() || uerr.Status < 400 || !rotateBackoff(i, r.Context()) {
+ 				break // ctx 取消：终止轮转（分类错误换号退避，WAF P0-2）
+ 			}
+ 			continue
+@@ -1266,6 +1273,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			h.cfg.Pool.BlockModelClear(acct.UID, bareModel, origin.scope)
++			h.cfg.Pool.NoteModelSuccess(acct.UID, bareModel, origin.scope)
+ 			if !h.cfg.Pool.SingleAccountEnabled() && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
+ 				h.cfg.Session.Bind(stickyKey, acct.UID)
+ 			}
+@@ -1344,7 +1352,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
+ 			// 供下次选号把免费/便宜的号排在前面。
+ 			if credit, ok := stats.Credit(); ok {
+-				h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, stats.TotalTokens(), origin.scope)
++				if sErr == nil {
++					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, stats.TotalTokens(), origin.scope)
++				} else {
++					h.cfg.Pool.NoteInterruptedCost(acct.UID, bareModel, credit, origin.scope)
++				}
+ 			} else if hasUsage {
+ 				// R9(c) 防护观测：usage 存在但 credit 缺失（如 global SSE 末帧未带 credit）。
+ 				// 不算合法成本观测（缺失≠0），仅记一条 WARN 协助排障，绝不写入账本。
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 10fdfb3f21a431174e6ca70d0cc56a0e383ba613..2b452e4ff54731c20e8c5d1b4b8adb4384f8264a 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -74,6 +74,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 
+ 	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
+ 	defer st.done()
++	inferenceCtx, direct := upstream.PinInferenceRoute(r.Context())
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
+@@ -97,11 +98,14 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		if !guard.submit(r.Context(), h, a, false, bare, func() {
+ 			origin = captureIdentity(a)
+ 			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++			if direct {
++				st.line = upstream.DirectRouteName
++			}
+ 
+ 			if edit {
+-				data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
++				data, err = h.cfg.Upstream.ImageEditsContext(inferenceCtx, a, json.RawMessage(out))
+ 			} else {
+-				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
++				data, err = h.cfg.Upstream.ImageGenerationsContext(inferenceCtx, a, json.RawMessage(out))
+ 			}
+ 		}) {
+ 			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
+@@ -122,13 +126,14 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 					return
+ 				}
+ 			}
+-			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+-			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
++			log.Printf("images %s model=%s attempt=%d: %T", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			if single || direct || a.ProxyName != "" || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+ 				break
+ 			}
+ 			continue
+ 		}
+ 		h.cfg.Pool.NoteSuccessFor(a, origin.current)
++		h.cfg.Pool.NoteModelSuccess(a.UID, bare, origin.scope)
+ 		lastErr = nil
+ 		recordImageUsage(h, st, realm, a.UID, bare, data, req, origin.scope)
+ 		if asString(req["response_format"]) == "b64_json" {
+diff --git a/internal/server/routing_integration_test.go b/internal/server/routing_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e1c770e4d0385fb1640efbdf820fb8b0847888f
+--- /dev/null
++++ b/internal/server/routing_integration_test.go
+@@ -0,0 +1,170 @@
++package server
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++func localRouteClient(t *testing.T, serve http.HandlerFunc) *upstream.Client {
++	t.Helper()
++	upstream.ConfigureInferenceDirect(false)
++	upstream.ConfigureProxies(nil)
++	srv := httptest.NewServer(serve)
++	t.Cleanup(func() {
++		srv.Close()
++		upstream.ConfigureInferenceDirect(false)
++		upstream.ConfigureProxies(nil)
++	})
++	c := upstream.New()
++	c.ChatBaseCN, c.BillingBaseCN, c.AgentToolBaseOverride = srv.URL, srv.URL, srv.URL
++	return c
++}
++
++func TestMissingRouteDoesNotFailOverToDefault(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policyImage, policyImageBody}, {policyVideo, policyVideoBody}, {policySearch, reserveSearchBody},
++	} {
++		for _, floor := range []int64{0, 10} {
++			t.Run(tc.path, func(t *testing.T) {
++				var hits atomic.Int32
++				c := localRouteClient(t, func(w http.ResponseWriter, r *http.Request) {
++					hits.Add(1)
++					w.WriteHeader(502)
++				})
++				upstream.ConfigureInferenceDirect(floor > 0)
++				first, backup := reserveAuth("first", floor), reserveAuth("backup", 0)
++				first.ProxyName, first.Priority = "missing-fixture", 5
++				h := newSearchHandler(c, first, backup)
++				defer h.cfg.Pool.Close()
++				w := postWithReserve(h, tc.path, tc.body)
++				if w.Code < 400 || hits.Load() != 0 || strings.Contains(w.Body.String(), first.ProxyName) {
++					t.Fatalf("floor=%d status=%d default hits=%d body=%s", floor, w.Code, hits.Load(), w.Body)
++				}
++			})
++		}
++	}
++}
++
++func TestInferenceDoesNotResubmitAcrossRouteReload(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policyImage, policyImageBody}, {policyVideo, policyVideoBody},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			var direct, proxied atomic.Int32
++			c := localRouteClient(t, func(w http.ResponseWriter, r *http.Request) {
++				direct.Add(1)
++				upstream.ConfigureInferenceDirect(false)
++				w.WriteHeader(502)
++			})
++			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				proxied.Add(1)
++				w.WriteHeader(502)
++			}))
++			defer proxy.Close()
++			upstream.ConfigureProxies(map[string]string{"line": proxy.URL})
++			upstream.ConfigureInferenceDirect(true)
++			first, second := reserveAuth("first", 0), reserveAuth("second", 0)
++			first.ProxyName, second.ProxyName = "line", "line"
++			h := newSearchHandler(c, first, second)
++			defer h.cfg.Pool.Close()
++			w := postWithReserve(h, tc.path, tc.body)
++			if w.Code < 400 || direct.Load() != 1 || proxied.Load() != 0 {
++				t.Fatalf("status=%d direct=%d proxied=%d", w.Code, direct.Load(), proxied.Load())
++			}
++		})
++	}
++}
++
++func TestDirectInferenceLeavesAccountSearchOnBoundProxy(t *testing.T) {
++	var direct, searches atomic.Int32
++	c := localRouteClient(t, func(w http.ResponseWriter, r *http.Request) {
++		direct.Add(1)
++		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
++			t.Errorf("unexpected direct path %s", r.URL.Path)
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		io.WriteString(w, sseOK)
++	})
++	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		searches.Add(1)
++		if !strings.Contains(r.URL.Path, "search") {
++			t.Errorf("unexpected bound path %s", r.URL.Path)
++		}
++		w.Header().Set("Content-Type", "application/json")
++		io.WriteString(w, searchOK)
++	}))
++	defer proxy.Close()
++	upstream.ConfigureProxies(map[string]string{"line": proxy.URL})
++	upstream.ConfigureInferenceDirect(true)
++	first := reserveAuth("first", 0)
++	first.ProxyName = "line"
++	h := newSearchHandler(c, first)
++	defer h.cfg.Pool.Close()
++	res := postWithReserve(h, policyChat, reserveChatBody)
++	search := postWithReserve(h, policySearch, reserveSearchBody)
++	if res.Code != 200 || search.Code != 200 || direct.Load() != 1 || searches.Load() != 1 {
++		t.Fatalf("chat=%d search=%d inference=%d bound=%d", res.Code, search.Code, direct.Load(), searches.Load())
++	}
++}
++
++func TestSuccessWithoutCreditRestartsModelBackoff(t *testing.T) {
++	for _, stream := range []bool{false, true} {
++		c := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
++		a := reserveAuth("limited", 0)
++		h := newSearchHandler(c, a)
++		p := h.cfg.Pool
++		p.CooldownSoftForModel(a.UID, time.Millisecond, time.Time{}, "glm-5.2", "6004 model rate limit")
++		time.Sleep(10 * time.Millisecond)
++		body := reserveChatBody
++		if stream {
++			body = strings.Replace(body, "{", `{"stream":true,`, 1)
++		}
++		if res := postWithReserve(h, policyChat, body); res.Code != 200 {
++			t.Fatalf("success fixture failed %d", res.Code)
++		}
++		p.CooldownSoftForModel(a.UID, time.Minute, time.Time{}, "glm-5.2", "6004 model rate limit")
++		st, _ := p.Status(a.UID)
++		if len(st.ModelCosts) != 0 || len(st.RateLimitedModels) != 1 || time.Until(st.RateLimitedModels[0].Until) > time.Minute {
++			t.Errorf("stream=%t missing credit was treated as a failed or free sample: %+v", stream, st.RateLimitedModels)
++		}
++		p.Close()
++	}
++}
++
++func TestMixedModelLimitDoesNotResubmit(t *testing.T) {
++	for _, tc := range []struct {
++		status int
++		body   string
++		want   int
++	}{
++		{402, `{"code":6004,"accessToken":"fixture-marker"}`, 503},
++		{400, `{"code":11102,"error":{"code":6004}}`, 429},
++		{400, `{"code":11128,"msg":"channel verification failed","error":{"code":6004},"requestId":"fixture-marker"}`, 400},
++		{200, `{"code":12153,"error":{"code":6004},"requestId":"fixture-marker"}`, 503},
++		{429, `{"error":{"errorCode":6004,"retry_after":91,"accessToken":"fixture-marker"}}`, 429},
++	} {
++		hits := 0
++		c := policyClient(func(*http.Request) *http.Response {
++			hits++
++			return policyReply(tc.status, tc.body, "")
++		})
++		first, second := reserveAuth("first", 0), reserveAuth("second", 0)
++		first.Priority = 7
++		h := newSearchHandler(c, first, second)
++		h.cfg.Pool.SetAccountRouting("round_robin", "tier_fallback")
++		res := postWithReserve(h, policyChat, reserveChatBody)
++		st, _ := h.cfg.Pool.Status(first.UID)
++		if res.Code != tc.want || hits != 1 || strings.Contains(res.Body.String(), "fixture-marker") ||
++			(len(st.RateLimitedModels) > 0) != (tc.want == 429) || tc.status == 402 && !st.Cooling {
++			t.Errorf("status=%d want=%d hits=%d model limits=%d body=%s", res.Code, tc.want, hits, len(st.RateLimitedModels), res.Body)
++		}
++		h.cfg.Pool.Close()
++	}
++}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 2b5e04a8ba1ce37a19affdf196d31ecf86fd45dd..ee3eb4f44ae91edb959b05f5c86db70ae7e411c8 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -158,7 +158,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			// 任何模式都保留上游的等待或拒绝，不重新提交搜索。
+-			if single || h.cfg.Pool.FixedAccountsEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
++			if single || acct.ProxyName != "" || h.cfg.Pool.FixedAccountsEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
+ 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
+ 				status := uerr.Status
+ 				if uerr.Kind.Throttled() {
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index 443a963b1d5244dade92439f469952bdfa1daedd..ebbb81e0b188bf33da663bfba15b4dd68b6c45e3 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -418,6 +418,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 
+ 	st := &chatStat{start: start, model: bare, mode: "video", toks: -1}
+ 	defer st.done()
++	inferenceCtx, direct := upstream.PinInferenceRoute(r.Context())
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
+@@ -441,8 +442,11 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		if !guard.submit(r.Context(), h, a, false, bare, func() {
+ 			origin = captureIdentity(a)
+ 			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++			if direct {
++				st.line = upstream.DirectRouteName
++			}
+ 
+-			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
++			data, err = h.cfg.Upstream.VideoGenerationsContext(inferenceCtx, a, json.RawMessage(out))
+ 		}) {
+ 			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
+ 				break
+@@ -462,8 +466,8 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 					return
+ 				}
+ 			}
+-			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+-			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
++			log.Printf("videos %s model=%s attempt=%d: %T", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			if single || direct || a.ProxyName != "" || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+ 				break
+ 			}
+ 			continue
+@@ -476,6 +480,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 			break // 任务可能已经提交，不能重复扣费。
+ 		}
+ 		h.cfg.Pool.NoteSuccessFor(a, origin.current)
++		h.cfg.Pool.NoteModelSuccess(a.UID, bare, origin.scope)
+ 		st.status = http.StatusOK
+ 		st.task = taskID
+ 		h.videoLedger.put(taskID, a.UID, realm, bare, origin.scope)
+diff --git a/internal/server/waf_test.go b/internal/server/waf_test.go
+index af32d463140a3822ad8ee141ea7c125bd54fc7c3..30ebf1545114e6a6da99153deeb2f9659796d354 100644
+--- a/internal/server/waf_test.go
++++ b/internal/server/waf_test.go
+@@ -237,10 +237,19 @@ func TestChatWafEscalatesSoftStreak(t *testing.T) {
+ 		t.Errorf("first WAF cool=%v want in [45s,75s]", d)
+ 	}
+ 
+-	// 等第一次冷却到期后再触发 → streak=2，时长翻倍（120s 抖动界 [90s,150s]）。
+ 	p.Cooldown("u1", pool.CoolSoft, 0, "force expiry")
+-	h.applyErrorPolicy("u1", upstream.ErrWafBlock, "", "", nil)
+-	st2, _ := p.Status("u1")
++	if p.ServableNow() {
++		t.Fatal("a local override must not remove a service hold")
++	}
++
++	// 使用短暂的首轮退避，实际到期后再测第二轮的翻倍时长。
++	p.Add(&auth.Auth{UID: "u2"})
++	p.SetSoftRateMax(10 * time.Millisecond)
++	h.applyErrorPolicy("u2", upstream.ErrWafBlock, "", "", nil)
++	time.Sleep(20 * time.Millisecond)
++	p.SetSoftRateMax(2 * time.Hour)
++	h.applyErrorPolicy("u2", upstream.ErrWafBlock, "", "", nil)
++	st2, _ := p.Status("u2")
+ 	if st2.SoftStreak != 2 {
+ 		t.Fatalf("second WAF should set soft_streak=2, got %d", st2.SoftStreak)
+ 	}
+diff --git a/internal/server/wafip_test.go b/internal/server/wafip_test.go
+index a2722d2bc11e96cede0243d9476683ca83c9065d..36f41d8918bb3f79210b516b2187a18c43b496e4 100644
+--- a/internal/server/wafip_test.go
++++ b/internal/server/wafip_test.go
+@@ -8,7 +8,6 @@ import (
+ 	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+-	"workbuddy2api/internal/pool"
+ )
+ 
+ // withWafIPWindow 注入短 IP 级判定窗（生产恒 60s；测试用 200ms 加速窗口过期验证）。
+@@ -188,16 +187,17 @@ func TestChatWafIPGateClearsAfterExpiry(t *testing.T) {
+ 		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+ 	)
++	p.SetSoftRateMax(120 * time.Millisecond)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+ 	wafRequest(h)
+ 	if rec := wafRequest(h); rec.Code != 503 || !h.wafIP.active() {
+ 		t.Fatalf("stage1 code=%d want 503 with IP diagnostic", rec.Code)
+ 	}
+-	// 等两个维度过期：IP 窗（150ms）+ 账号软冷却（wafCooldownBase 抖动下界 45s
+-	// 太长——直接 Cooldown 0 强制解除，聚焦 IP 窗语义）。
++	// 同时等待 IP 窗和两个账号的软冷却到期。
+ 	time.Sleep(200 * time.Millisecond)
+-	p.Cooldown("u1", pool.CoolSoft, 0, "force expiry")
+-	p.Cooldown("u2", pool.CoolSoft, 0, "force expiry")
++	if !p.ServableNow() {
++		t.Fatal("account cooldown did not expire")
++	}
+ 	rec2 := wafRequest(h)
+ 	if rec2.Code != 503 || h.wafIP.active() || !strings.Contains(rec2.Body.String(), "waf_blocked") {
+ 		t.Fatalf("stage2 code=%d body=%s want 503 without IP diagnostic", rec2.Code, rec2.Body)
+diff --git a/internal/session/disabled_policy_test.go b/internal/session/disabled_policy_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..67c4122ea434f4775f3321f5a492e1330eed3444
+--- /dev/null
++++ b/internal/session/disabled_policy_test.go
+@@ -0,0 +1,28 @@
++package session
++
++import (
++	"testing"
++	"time"
++)
++
++func TestDisabledAffinitySkipsAvailabilityAndBinding(t *testing.T) {
++	calls := 0
++	r := New(Config{AvailableForModel: func(string) []string {
++		calls++
++		return []string{"a"}
++	}})
++	check := func(on bool, ttl time.Duration) {
++		t.Helper()
++		r.SetPolicy(on, ttl)
++		r.Bind("session", "a")
++		if _, ok := r.ResolveForModel("session", "m"); ok || calls != 0 || r.Count() != 0 {
++			t.Fatal("disabled affinity performed work")
++		}
++	}
++	check(false, time.Hour)
++	check(true, 0)
++	r.SetPolicy(true, time.Hour)
++	if v, ok := r.ResolveForModel("session", "m"); !ok || v != "a" {
++		t.Fatal("did not enable sticky routing")
++	}
++}
+diff --git a/internal/session/session.go b/internal/session/session.go
+index 9ed4db270b1129e93f47b6ce024a22ecc92e171f..a399583770945224b0183facf2854a4ad09f909a 100644
+--- a/internal/session/session.go
++++ b/internal/session/session.go
+@@ -85,7 +85,7 @@ func New(cfg Config) *Router {
+ }
+ 
+ // SetPolicy 热更新会话亲和开关与 TTL（面板账号路由编排策略）。关闭亲和性时
+-// 不再解析/写入绑定；重新开启后旧绑定若未过期仍可命中。TTL 为空时保留现值。
++// 不再解析/写入绑定；重新开启后旧绑定若未过期仍可命中。TTL 为零时停用绑定。
+ func (r *Router) SetPolicy(affinity bool, ttl time.Duration) {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+@@ -173,6 +173,11 @@ func (r *Router) LoadFromStore() {
+ // 对其他模型仍可用（见 pool.healthyForModel 的模型级冷却豁免）。若只按账号级
+ // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
+ func (r *Router) ResolveForModel(key, model string) (string, bool) {
++	// Model-aware availability can refresh a catalog. Disabled affinity must
++	// not perform lookups or cause upstream work.
++	if enabled, ttl := r.Policy(); !enabled || ttl <= 0 {
++		return "", false
++	}
+ 	now := time.Now()
+ 	available := r.availableSet(model)
+ 
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index c94409c015791cad6e461d41950994f0109a66cf..77018dc37f08695f60e3ddda2b1e068b1e5eea3d 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -908,16 +908,13 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 		}
+ 		return kind
+ 	}
+-	if signals.code == modelRateLimitCode {
+-		return ErrSoftRate
+-	}
+ 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
+ 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 虽不含余额词、
+ 	// 但可能被更宽的 4xx 兜底归为 ErrClient（只换号不避让），该坏号会留在池内反复被选中。
+ 	// 先于 hardRule：11102 答复的 msg 是模型不存在，不含 credit/quota/积分 等计费词，
+ 	// 正常不会撞 hardRule，但前置判定让语义零歧义（防上游未来在 msg 里混入余额词）。
+ 	// 只认 400/404（见 IsModelBlocked），429+11102 落下方 status==429 层走限流语义。
+-	if IsModelBlocked(status, body) {
++	if signals.code != modelRateLimitCode && IsModelBlocked(status, body) {
+ 		return ErrModelBlocked
+ 	}
+ 	if status == http.StatusPaymentRequired {
+@@ -952,6 +949,11 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 	if status == http.StatusTooManyRequests && hasBusinessCode(body, "14018") {
+ 		return ErrHardCredit
+ 	}
++	// Only a confirmed 6004 can narrow the hold to one model. HTTP 402,
++	// account policy and explicit billing refusals above remain terminal.
++	if signals.code == modelRateLimitCode {
++		return ErrSoftRate
++	}
+ 	// 6020「排队等待」不是账号级限流：队列全局共享，账号不该被冷却。必须判在
+ 	// 通用 429 兜底之前（issue #416）。只认 429，200 + 6020 文案不改变分类。
+ 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
+@@ -1239,13 +1241,23 @@ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
+ //   - 其余（默认开关关闭，或账号任务类）：沿用账号绑定线路 → 共享 client 的旧语义。
+ //     线路未知/停用/地址非法时返回明确 error，调用方直接失败，不静默直连。
+ func (c *Client) clientForClass(a *auth.Auth, class trafficClass, chat bool) (*http.Client, error) {
++	return c.clientForContext(context.Background(), a, class, chat)
++}
++
++func (c *Client) clientForContext(ctx context.Context, a *auth.Auth, class trafficClass, chat bool) (*http.Client, error) {
+ 	if a != nil {
+ 		if err := c.checkAccountRealm(a); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+-	if class == trafficInference && InferenceDirectEnabled() {
+-		return c.directClient(chat), nil
++	if class == trafficInference {
++		direct, pinned := ctx.Value(inferenceRouteKey{}).(bool)
++		if !pinned {
++			direct = InferenceDirectEnabled()
++		}
++		if direct {
++			return c.directClient(chat), nil
++		}
+ 	}
+ 	name := ""
+ 	if a != nil {
+@@ -1260,7 +1272,7 @@ func (c *Client) clientForClass(a *auth.Auth, class trafficClass, chat bool) (*h
+ 		}
+ 		return &http.Client{Timeout: 120 * time.Second, Transport: newTransport()}, nil
+ 	}
+-	tr, err := TransportFor(name)
++	tr, err := c.routeTransport(name)
+ 	if err != nil {
+ 		label := ""
+ 		if a != nil {
+@@ -1268,7 +1280,6 @@ func (c *Client) clientForClass(a *auth.Auth, class trafficClass, chat bool) (*h
+ 		}
+ 		return nil, fmt.Errorf("账号 %s出口线路不可用：%w", label, err)
+ 	}
+-	tr = c.configuredTransport(tr)
+ 	if chat {
+ 		// 聊天无总时长（SSE 长流），首字节由 Transport 的 ResponseHeaderTimeout 管
+ 		return &http.Client{Timeout: 0, Transport: tr}, nil
+@@ -1280,11 +1291,6 @@ func (c *Client) clientForClass(a *auth.Auth, class trafficClass, chat bool) (*h
+ 	return &http.Client{Timeout: timeout, Transport: tr}, nil
+ }
+ 
+-// chatHTTPFor 聊天用 client（推理类；开启推理直连时走独立直连连接池）。
+-func (c *Client) chatHTTPFor(a *auth.Auth) (*http.Client, error) {
+-	return c.clientForClass(a, trafficInference, true)
+-}
+-
+ // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。
+ const defaultGlobalBase = "https://www.workbuddy.ai"
+ 
+@@ -1431,7 +1437,7 @@ func (c *Client) credentialResponse(a *auth.Auth, req *http.Request) (*http.Resp
+ }
+ 
+ func (c *Client) credentialResponseClass(a *auth.Auth, class trafficClass, req *http.Request) (*http.Response, error) {
+-	client, err := c.clientForClass(a, class, false)
++	client, err := c.clientForContext(req.Context(), a, class, false)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1835,7 +1841,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 	if c.globalOn(a) {
+ 		prepared = ensureConsoleSystem(prepared)
+ 	}
+-	chatClient, cerr := c.chatHTTPFor(a)
++	chatClient, cerr := c.clientForContext(ctx, a, trafficInference, true)
+ 	if cerr != nil {
+ 		// 线路配置错误：立刻失败、**不进轮转**（换多少个号都一样），也不喂熔断 ——
+ 		// 这是配置问题，不是账号问题（见 clientFor 的注释）。
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index 6fb8cabd64a33cddb01b1730802a48da9f21380d..042675c293f86514fdafcc9804acfb13db61eef7 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -125,6 +125,7 @@ type errorSignals struct {
+ 	revoked        bool
+ 	page           ErrKind
+ 	rate14003      bool
++	hasModelLimit  bool
+ 	modelBusy      bool
+ 	otherCode      bool
+ 	rateWait       time.Duration
+@@ -388,7 +389,13 @@ func (s *errorSignals) readCode(raw json.RawMessage) string {
+ 			s.named = ErrAuthRejected
+ 		}
+ 	default:
+-		if numericBusinessCode.MatchString(code) && (s.code == "" || code == "12153" || code == "11140" || code == modelRateLimitCode) {
++		s.hasModelLimit = s.hasModelLimit || code == modelRateLimitCode
++		// A model limit may override a generic wrapper or a self-healing
++		// model lookup failure. It must never replace an account refusal.
++		weaker := func(v string) bool { return v == "400" || v == "429" || v == modelBlockCode }
++		if numericBusinessCode.MatchString(code) && (s.code == "" || code == "12153" || code == "11140" ||
++			code == modelRateLimitCode && weaker(s.code) ||
++			s.code == modelRateLimitCode && !weaker(code)) {
+ 			s.code = code
+ 		}
+ 	}
+@@ -606,7 +613,9 @@ func (signals errorSignals) httpError(status int, header http.Header, body strin
+ 	} else {
+ 		e.RetryAfter = retryWait(header, body)
+ 	}
+-	e.retryDisabled = RetryDisabled([]byte(body))
++	// Even when an ambiguous envelope cannot be narrowed to one model,
++	// a structured rate-limit refusal still forbids replay.
++	e.retryDisabled = signals.hasModelLimit || RetryDisabled([]byte(body))
+ 	e.gatewayPage = signals.page != ErrNone
+ 	if kind == ErrTokenExpired && !e.retryDisabled && !e.gatewayPage {
+ 		e.accessExpired = signals.accessExpiry(status, header, body)
+diff --git a/internal/upstream/route_guard_test.go b/internal/upstream/route_guard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c06e2b91b4a63b73b9249bf5465eb3289e89c1cf
+--- /dev/null
++++ b/internal/upstream/route_guard_test.go
+@@ -0,0 +1,118 @@
++package upstream
++
++import (
++	"context"
++	"net/http"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestPinnedInferenceRouteIndependentOfAccountTraffic(t *testing.T) {
++	resetTrafficState(t)
++	c := New()
++	a := &auth.Auth{UID: "one", ProxyName: "missing"}
++	proxied, _ := PinInferenceRoute(context.Background())
++	ConfigureInferenceDirect(true)
++	direct, _ := PinInferenceRoute(context.Background())
++	if client, err := c.clientForContext(proxied, a, trafficInference, true); err == nil || client != nil {
++		t.Fatal("unbound direct fallback after reload")
++	}
++	ConfigureInferenceDirect(false)
++	if client, err := c.clientForContext(direct, a, trafficInference, true); err != nil || client.Transport.(*http.Transport).Proxy != nil {
++		t.Fatal("in-flight route changed")
++	}
++	if client, err := c.clientForContext(direct, a, trafficAccount, false); err == nil || client != nil {
++		t.Fatal("billing followed inference route")
++	}
++}
++
++func TestRouteCacheConcurrentReload(t *testing.T) {
++	resetTrafficState(t)
++	c := New()
++	a := &auth.Auth{UID: "one", ProxyName: "line"}
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for i := 0; i < 80; i++ {
++				if client, err := c.clientFor(a, false); err == nil {
++					tr := client.Transport.(*http.Transport)
++					if tr.Proxy == nil || tr.ResponseHeaderTimeout != c.HTTP.Timeout {
++						t.Errorf("invalid transport")
++						return
++					}
++				}
++			}
++		}()
++	}
++	for i := 0; i < 40; i++ {
++		ConfigureProxies(map[string]string{"line": "http://127.0.0.1:8080"})
++		ConfigureProxies(nil)
++	}
++	wg.Wait()
++	if _, err := c.clientFor(a, false); err == nil {
++		t.Fatal("stale transport survived route removal")
++	}
++}
++
++func TestModelLimitCannotOverrideRefusal(t *testing.T) {
++	for _, tc := range []struct {
++		status int
++		body   string
++		want   ErrKind
++	}{
++		{402, `{"code":6004}`, ErrHardCredit},
++		{400, `{"code":11102,"error":{"code":6004}}`, ErrSoftRate},
++		{400, `{"code":6004,"message":"service info not found"}`, ErrSoftRate},
++		{200, `{"code":12153,"data":{"code":6004}}`, ErrSessionDead},
++		{403, `{"code":11140,"message":"abnormal activity","data":{"code":6004}}`, ErrAccountRestricted},
++		{400, `{"code":11128,"msg":"channel verification failed","error":{"errorCode":6004}}`, ErrAccountFault},
++		{429, `{"code":14018,"error":{"code":6004}}`, ErrHardCredit},
++		{200, `{"code":14018,"error":{"code":6004}}`, ErrHardCredit},
++		{200, `{"code":429,"error":{"errorCode":6004}}`, ErrSoftRate},
++		{400, `{"error":{"errorCode":6004,"message":"quota exceeded"}}`, ErrSoftRate},
++	} {
++		ue := HTTPError(tc.status, nil, tc.body)
++		if ue == nil || ue.Kind != tc.want || !ue.StopsReplay() {
++			t.Errorf("%d %s got %v want %v and no replay", tc.status, tc.body, ue, tc.want)
++		}
++	}
++	if err := HTTPError(400, nil, `{"code":99999,"error":{"code":6004}}`); !err.StopsReplay() {
++		t.Fatal("ambiguous rate limit must never trigger a replay")
++	}
++	if IsModelRateLimit(`{"code":14003,"data":{"code":6004}}`) {
++		t.Fatal("conflicting data must not narrow a general rate limit")
++	}
++}
++
++func TestBoundConnectionPoolReuseAndInvalidation(t *testing.T) {
++	resetTrafficState(t)
++	c := New()
++	c.HeaderTimeout = 27 * time.Second
++	a := &auth.Auth{UID: "a", ProxyName: "bound"}
++	ConfigureProxies(map[string]string{"bound": "http://127.0.0.1:8011"})
++	chat, err := c.clientForClass(a, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	bill, err := c.clientFor(a, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if chat.Transport != bill.Transport || chat.Transport.(*http.Transport).ResponseHeaderTimeout != c.HeaderTimeout {
++		t.Error("same client and route lost their configured pool")
++	}
++	ConfigureProxies(map[string]string{"bound": "http://127.0.0.1:8012"})
++	changed, err := c.clientFor(a, false)
++	if err != nil || changed.Transport == bill.Transport {
++		t.Fatal("cached route survived a proxy change")
++	}
++	ConfigureProxies(nil)
++	if acct, err := c.clientFor(a, false); err == nil || acct != nil {
++		t.Fatal("removed route fell back to a cached connection")
++	}
++}
+diff --git a/internal/upstream/traffic.go b/internal/upstream/traffic.go
+index 06696171416f67f51e40fed02453f10dc1229e97..a9f8dd8bec15fde02bbc4add37e424b834f0590b 100644
+--- a/internal/upstream/traffic.go
++++ b/internal/upstream/traffic.go
+@@ -1,8 +1,9 @@
+ package upstream
+ 
+ import (
++	"context"
++	"fmt"
+ 	"net/http"
+-	"sync"
+ 	"sync/atomic"
+ 	"time"
+ )
+@@ -38,6 +39,15 @@ func InferenceDirectEnabled() bool {
+ 	return inferenceDirect.Load()
+ }
+ 
++type inferenceRouteKey struct{}
++
++// PinInferenceRoute snapshots the inference switch for one incoming request.
++// Account tasks never read this value, including billing checks and video polls.
++func PinInferenceRoute(ctx context.Context) (context.Context, bool) {
++	direct := InferenceDirectEnabled()
++	return context.WithValue(ctx, inferenceRouteKey{}, direct), direct
++}
++
+ // newDirectTransport 构造无代理 Transport：Proxy 显式为 nil，因此既不会读取
+ // HTTP_PROXY/HTTPS_PROXY，也不会复用任何账号线路的连接池。
+ // 除 Proxy 外与 newTransport 的参数保持一致（TLS 握手超时、h2 开关、keepalive）。
+@@ -47,32 +57,49 @@ func newDirectTransport() *http.Transport {
+ 	return tr
+ }
+ 
+-// configuredTransport 给 Transport 套上本 Client 的配置超时（首字节与短 RPC）。
+-// 账号线路 TransportFor 缓存只按线路名/地址建立，因此这里在取到 Transport 后
+-// 按当前 Client 配置覆盖：既保持旧有共享连接池语义，又让
+-// upstream.header_timeout_seconds / timeout_seconds 对绑定线路真正生效。
+-func (c *Client) configuredTransport(tr *http.Transport) *http.Transport {
+-	if tr == nil {
+-		return tr
+-	}
+-	var target time.Duration
++func (c *Client) headerTimeout() time.Duration {
+ 	if c.HeaderTimeout > 0 {
+-		target = c.HeaderTimeout
+-	} else if c.HTTP != nil && c.HTTP.Timeout > 0 {
+-		target = c.HTTP.Timeout
++		return c.HeaderTimeout
+ 	}
+-	if target <= 0 {
+-		return tr
++	if c.HTTP != nil && c.HTTP.Timeout > 0 {
++		return c.HTTP.Timeout
+ 	}
+-	// TransportFor caches one transport per route and it is shared by all Client
+-	// instances. Never mutate that shared object because a later client with a
+-	// different header timeout would change an in-flight client's behavior.
+-	clone := tr.Clone()
+-	clone.ResponseHeaderTimeout = target
+-	return clone
++	return responseHeaderTimeout
++}
++
++// A route's underlying transport changes whenever the proxy table reloads.
++// Never mutate a shared transport or clone a new connection pool per request.
++type routeTimeout struct {
++	base    *http.Transport
++	timeout time.Duration
+ }
+ 
+-var transportTimeoutMu sync.Mutex
++func (c *Client) routeTransport(name string) (*http.Transport, error) {
++	base, err := TransportFor(name)
++	if err != nil {
++		return nil, err
++	}
++	target := c.headerTimeout()
++	if base.ResponseHeaderTimeout == target {
++		return base, nil
++	}
++	key := routeTimeout{base, target}
++	routes.mu.Lock()
++	defer routes.mu.Unlock()
++	if name != DirectRouteName && routes.cache[name] != base {
++		return nil, fmt.Errorf("出口线路已变更，请重试")
++	}
++	if tr := routes.timed[key]; tr != nil {
++		return tr, nil
++	}
++	tr := base.Clone()
++	tr.ResponseHeaderTimeout = target
++	if routes.timed == nil {
++		routes.timed = make(map[routeTimeout]*http.Transport)
++	}
++	routes.timed[key] = tr
++	return tr, nil
++}
+ 
+ // directClient 返回本 Client 复用的直连客户端（聊天无总时长上限；其余沿用
+ // HTTP 超时）。每个 Client 独立持有一份直连 Transport，和账号线路缓存、
+@@ -82,7 +109,8 @@ func (c *Client) directClient(chat bool) *http.Client {
+ 	c.directMu.Lock()
+ 	defer c.directMu.Unlock()
+ 	if c.directTr == nil {
+-		c.directTr = c.configuredTransport(newDirectTransport())
++		c.directTr = newDirectTransport()
++		c.directTr.ResponseHeaderTimeout = c.headerTimeout()
+ 	}
+ 	if chat {
+ 		if c.directChat == nil {
+diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
+index 46222668dbe6bba7b4a11e0152c9410af69afc04..6e54d8fd4b02d72252af3b3f96e83229ffa0943f 100644
+--- a/internal/upstream/transport.go
++++ b/internal/upstream/transport.go
+@@ -8,6 +8,7 @@ package upstream
+ import (
+ 	"crypto/tls"
+ 	"fmt"
++	"maps"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+@@ -149,24 +150,37 @@ var routes = struct {
+ 	mu    sync.RWMutex
+ 	table map[string]string
+ 	cache map[string]*http.Transport
++	timed map[routeTimeout]*http.Transport
+ }{table: map[string]string{}, cache: map[string]*http.Transport{}}
+ 
+ // ConfigureProxies 注入「线路名 → 代理地址」表（main 启动时调用一次；传 nil 清空）。
+ func ConfigureProxies(table map[string]string) {
+-	routes.mu.Lock()
+-	defer routes.mu.Unlock()
+-	routes.table = map[string]string{}
+-	// 清缓存：地址改了必须重建连接池，否则旧代理连接会继续用
+-	routes.cache = map[string]*http.Transport{}
++	clean := make(map[string]string, len(table))
+ 	for name, addr := range table {
+ 		n := strings.TrimSpace(name)
+ 		v := strings.TrimSpace(addr)
+ 		// 保留名由 TransportFor 直接处理，不能出现在线路表里（否则一个名为
+ 		// __direct__ 的代理线路会被静默忽略，排障时找不到原因）。
+ 		if n != "" && n != DirectRouteName && v != "" {
+-			routes.table[n] = v
++			clean[n] = v
+ 		}
+ 	}
++	routes.mu.Lock()
++	if maps.Equal(routes.table, clean) {
++		routes.mu.Unlock()
++		return
++	}
++	old, timed := routes.cache, routes.timed
++	routes.table = clean
++	routes.cache = map[string]*http.Transport{}
++	routes.timed = nil
++	routes.mu.Unlock()
++	for _, tr := range old {
++		tr.CloseIdleConnections()
++	}
++	for _, tr := range timed {
++		tr.CloseIdleConnections()
++	}
+ }
+ 
+ // RouteNames 已配置的线路名（升序；供启动日志与排障）。

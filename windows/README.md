@@ -41,6 +41,12 @@ v1.0.86 起发布包不再带 `.sig`，仓库里的 `update.ps1` 也从「验签
 
 ## 启动器（安装版）
 
+**「管理面板已就绪」只代表面板已通过健康检查。** 如果上方出现「本机网关启动失败」，面板仍可打开，
+但账号同步和请求转发可能受影响。运行 `powershell -ExecutionPolicy Bypass -File .\windows\service-tools.ps1 status`
+可分别查看面板和网关状态。若 Windows 拒绝启动 `upstream\wb2api.exe`，请先看启动窗口里的系统报错。
+若进程启动后立即退出，再查 `upstream\data\server.err.log`。旧版 `update.cmd` 会保留启动脚本，
+要更新网关和启动器，请使用新版 `WorkBuddyManagerSetup.exe` 覆盖安装到原目录。
+
 **计划任务提示找不到 `python3` 时**，请用新版 `WorkBuddyManagerSetup.exe` 覆盖安装到原目录，再启动项目。
 启动器会把随包的 `.runtime\python\python.exe`（或项目 `.venv`）通过 `WB2A_PYTHON` 传给网关，
 无需安装系统 Python 或修改 `PATH`。如已在启动环境中为 `WB2A_PYTHON` 指定有效的本地 `.exe` 绝对路径，会沿用该设置。

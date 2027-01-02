@@ -1,0 +1,783 @@
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index fd3e3f2aaa87aadaba007fa9447be084fafc417f..b45dc3bf866aa029c94de79eb4fbba74bb99dcd8 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -80,7 +80,7 @@ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, t
+ 	switch {
+ 	case !e.a.RealmAllowed():
+ 		return "unavailable", 0
+-	case e.manualDisabled:
++	case e.manualDisabled || e.cachePaused():
+ 		return "paused", 0
+ 	case e.disabled:
+ 		switch {
+diff --git a/internal/pool/cache_guard.go b/internal/pool/cache_guard.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e2d5f35753efb517a776f24f5ecc0c5bdda896c
+--- /dev/null
++++ b/internal/pool/cache_guard.go
+@@ -0,0 +1,174 @@
++package pool
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// CacheGuardPolicy applies to this pool. It is off until an administrator opts in.
++type CacheGuardPolicy struct {
++	Enabled     bool `json:"enabled"`
++	Threshold   int  `json:"threshold"`
++	Consecutive int  `json:"consecutive"`
++	MinTokens   int  `json:"min_tokens"`
++}
++
++func (c CacheGuardPolicy) Valid() bool {
++	return c.Threshold >= 0 && c.Threshold <= 99 && c.Consecutive >= 2 && c.Consecutive <= 100 &&
++		c.MinTokens >= 1 && c.MinTokens <= 10000000
++}
++
++func (p *Pool) restoreCacheGuardLocked(c *CacheGuardPolicy) {
++	p.cacheGuard = CacheGuardPolicy{}
++	if c != nil && c.Valid() {
++		p.cacheGuard = *c
++	}
++}
++
++func (p *Pool) cachePolicyLocked() CacheGuardPolicy {
++	if p.cacheGuard.Valid() {
++		return p.cacheGuard
++	}
++	return CacheGuardPolicy{Threshold: 1, Consecutive: 3, MinTokens: 1024}
++}
++
++// A pause is separate from manual disablement, refresh risk and cooldowns.
++// The random ID identifies this particular pause; stale reviews cannot clear a new one.
++type cacheGuardState struct {
++	Streak  int    `json:"streak"`
++	Hit     int    `json:"hit"`
++	Miss    int    `json:"miss"`
++	At      int64  `json:"at"`
++	PauseID string `json:"pause_id,omitempty"`
++}
++
++func (e *entry) cachePaused() bool {
++	return e.cacheGuard != nil && e.cacheGuard.PauseID != ""
++}
++
++type CacheGuardRow struct {
++	UID      string `json:"uid"`
++	Realm    string `json:"realm"`
++	Nickname string `json:"nickname"`
++	cacheGuardState
++}
++
++type CacheGuardStatus struct {
++	Policy   CacheGuardPolicy `json:"policy"`
++	Accounts []CacheGuardRow  `json:"accounts"`
++}
++
++func (p *Pool) CacheGuardStatus() CacheGuardStatus {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	out := CacheGuardStatus{Policy: p.cachePolicyLocked(), Accounts: []CacheGuardRow{}}
++	for uid, e := range p.byUID {
++		if e.cacheGuard != nil {
++			out.Accounts = append(out.Accounts, CacheGuardRow{uid, e.a.NativeRealm(), e.a.Nickname, *e.cacheGuard})
++		}
++	}
++	return out
++}
++
++func (p *Pool) SetCacheGuard(policy CacheGuardPolicy) bool {
++	if !policy.Valid() {
++		return false
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.cachePolicyLocked() != policy {
++		p.cacheGuard = policy
++		for _, e := range p.stateEntriesLocked() {
++			e.cacheEpoch++
++			if !e.cachePaused() {
++				e.cacheGuard = nil
++			}
++		}
++		p.saveLocked()
++	}
++	return true
++}
++
++func (p *Pool) ResumeCacheGuard(pauseID string) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	for _, e := range p.byUID {
++		if e.cachePaused() && e.cacheGuard.PauseID == pauseID {
++			e.cacheGuard = nil
++			e.cacheEpoch++
++			p.saveLocked()
++			return true
++		}
++	}
++	return false
++}
++
++// Bind the observation at dispatch. Identity changes, a policy edit or review
++// invalidate in-flight observations, including requests from another enterprise.
++type CacheObservation struct {
++	owner *entry
++	scope ReplyScope
++	epoch uint64
++}
++
++func (p *Pool) BeginCacheObservation(a *auth.Auth) CacheObservation {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	if a != nil && p.cacheGuard.Enabled {
++		if e := p.selectedLocked(a.UID, a); e != nil && !e.cachePaused() {
++			return CacheObservation{e, ScopeOf(a), e.cacheEpoch}
++		}
++	}
++	return CacheObservation{}
++}
++
++// The JSON parser returns float64. Do not infer hit/miss from prompt_tokens or
++// turn a missing, negative, fractional or unreasonable number into a zero.
++func cacheToken(v any) (int, bool) {
++	n, ok := v.(float64)
++	if !ok || !(n >= 0 && n <= 1000000000) || float64(int(n)) != n {
++		return 0, false
++	}
++	return int(n), true
++}
++
++// Called once, only after a successful chat. Compare the same rounded percent
++// displayed in request logs. Unmeasurable or small successes break a streak.
++func (p *Pool) ObserveCache(o CacheObservation, usage map[string]any) {
++	if o.owner == nil {
++		return
++	}
++	hit, h := cacheToken(usage["prompt_cache_hit_tokens"])
++	miss, m := cacheToken(usage["prompt_cache_miss_tokens"])
++	total := int64(hit + miss)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e := p.cooldownTargetLocked(o.scope.uid, []ReplyScope{o.scope})
++	c := p.cacheGuard
++	if e != o.owner || e.cacheEpoch != o.epoch || e.cachePaused() || !c.Enabled || !c.Valid() {
++		return
++	}
++	if !h || !m || total < int64(c.MinTokens) || (200*int64(hit)+total)/(2*total) > int64(c.Threshold) {
++		if e.cacheGuard != nil {
++			e.cacheGuard = nil
++			p.dirty.Store(true)
++		}
++		return
++	}
++	s := &cacheGuardState{Streak: 1, Hit: hit, Miss: miss, At: time.Now().Unix()}
++	if e.cacheGuard != nil {
++		s.Streak += e.cacheGuard.Streak
++	}
++	e.cacheGuard = s
++	if s.Streak >= c.Consecutive {
++		var id [16]byte
++		rand.Read(id[:])
++		s.PauseID = hex.EncodeToString(id[:])
++		p.saveLocked()
++	} else {
++		p.dirty.Store(true)
++	}
++}
+diff --git a/internal/pool/cache_guard_test.go b/internal/pool/cache_guard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..96c747b2a482ae370aa7ce3afc21605312ea5767
+--- /dev/null
++++ b/internal/pool/cache_guard_test.go
+@@ -0,0 +1,153 @@
++package pool
++
++import (
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func guardSample(hit, miss any) map[string]any {
++	return map[string]any{"prompt_cache_hit_tokens": hit, "prompt_cache_miss_tokens": miss}
++}
++
++func TestCacheGuardSamples641(t *testing.T) {
++	p := New("")
++	a := &auth.Auth{UID: "shared00-a"}
++	b := &auth.Auth{UID: "shared00-b"}
++	p.Add(a)
++	p.Add(b)
++	low := guardSample(14.0, 986.0) // shown as 1%
++	note := func(u map[string]any) { p.ObserveCache(p.BeginCacheObservation(a), u) }
++	for i := 0; i < 5; i++ {
++		note(low)
++	}
++	if s := p.CacheGuardStatus(); s.Policy.Enabled || len(s.Accounts) != 0 || s.Policy.Threshold != 1 || s.Policy.Consecutive != 3 {
++		t.Fatalf("default guard %+v", s)
++	}
++	c := CacheGuardPolicy{true, 1, 2, 1000}
++	p.SetCacheGuard(c)
++	for _, skip := range []map[string]any{
++		nil, guardSample(nil, 1000.0), guardSample(0.0, nil), guardSample(0.0, 0.0),
++		guardSample(-1.0, 10000.0), guardSample(1.1, 1000.0), guardSample(0.0, true),
++		guardSample(0.0, 1e17), guardSample(0.0, 999.0), guardSample(15.0, 985.0),
++	} {
++		note(low)
++		note(skip)
++		if s := p.CacheGuardStatus(); len(s.Accounts) != 0 {
++			t.Fatalf("bad sample %v did not break streak %+v", skip, s)
++		}
++	}
++	old := p.BeginCacheObservation(a)
++	note(low)
++	c.Consecutive = 3
++	p.SetCacheGuard(c)
++	p.ObserveCache(old, low)
++	if len(p.CacheGuardStatus().Accounts) != 0 {
++		t.Fatal("old result after policy edit")
++	}
++	note(low)
++	p.ObserveCache(p.BeginCacheObservation(b), low)
++	note(guardSample(0.0, 1000.0))
++	if !p.CanDispatch(a, "") {
++		t.Fatal("cross-account streak")
++	}
++	old = p.BeginCacheObservation(a)
++	note(low)
++	if p.CanDispatch(a, "") || p.PickStickyForRealm(a.UID, "m", "cn") != nil || p.Pick("") != b {
++		t.Fatal("wrong account excluded")
++	}
++	c.Enabled = false
++	p.SetCacheGuard(c)
++	s := p.CacheGuardStatus()
++	if len(s.Accounts) != 1 || s.Accounts[0].UID != a.UID || s.Accounts[0].Streak != 3 || s.Accounts[0].PauseID == "" {
++		t.Fatalf("status after disable %+v", s)
++	}
++	id := s.Accounts[0].PauseID
++	p.SetManualDisabled(a.UID, true, "manual")
++	p.Cooldown(a.UID, CoolHard, time.Hour, "hold")
++	if !p.ResumeCacheGuard(id) || p.ResumeCacheGuard(id) {
++		t.Fatal("stale review")
++	}
++	c.Enabled = true
++	p.SetCacheGuard(c)
++	p.ObserveCache(old, low)
++	st, _ := p.Status(a.UID)
++	if !st.ManualDisabled || !st.Cooling || st.CacheGuardPaused || len(p.CacheGuardStatus().Accounts) != 0 {
++		t.Fatalf("lost unrelated hold %+v", st)
++	}
++}
++
++func TestCacheGuardFixedRestart641(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p := New(path)
++	a := &auth.Auth{UID: "u1", AccessToken: "a"}
++	p.Add(a)
++	p.SetSingleAccount(true)
++	if p.Pick("") != a {
++		t.Fatal("pin")
++	}
++	p.Add(&auth.Auth{UID: "u2"})
++	policy := CacheGuardPolicy{true, 1, 2, 10}
++	p.SetCacheGuard(policy)
++	low := guardSample(1.0, 99.0)
++	for i := 0; i < 2; i++ {
++		p.ObserveCache(p.BeginCacheObservation(a), low)
++	}
++	if p.Pick("") != nil || p.SingleStatus().CN.State != "paused" {
++		t.Fatal("fixed account switched")
++	}
++	p.Close()
++	q := New(path)
++	defer q.Close()
++	q.Add(a)
++	q.Add(&auth.Auth{UID: "u2"})
++	q.SetSingleAccount(true)
++	s := q.CacheGuardStatus()
++	if s.Policy != policy || len(s.Accounts) != 1 || q.Pick("") != nil || !q.ResumeCacheGuard(s.Accounts[0].PauseID) || q.Pick("") != a {
++		t.Fatalf("restart %+v", s)
++	}
++	var wg sync.WaitGroup
++	old := q.BeginCacheObservation(a)
++	for i := 0; i < 10; i++ {
++		observation := q.BeginCacheObservation(a)
++		wg.Add(1)
++		go func() { defer wg.Done(); q.ObserveCache(observation, low) }()
++	}
++	wg.Wait()
++	now := q.CacheGuardStatus().Accounts[0]
++	if now.Streak != 2 || q.ResumeCacheGuard(s.Accounts[0].PauseID) || !q.ResumeCacheGuard(now.PauseID) {
++		t.Fatalf("overlapping reviews %+v", now)
++	}
++	q.ObserveCache(old, low)
++	q.ObserveCache(q.BeginCacheObservation(a), low)
++	if q.Pick("") != a {
++		t.Fatal("late request restored a reviewed pause")
++	}
++	other := &auth.Auth{UID: a.UID, EnterpriseID: "other", AccessToken: "other"}
++	old = q.BeginCacheObservation(a)
++	q.Add(other)
++	q.ObserveCache(old, low)
++	if len(q.CacheGuardStatus().Accounts) != 0 {
++		t.Fatal("same UID, different enterprise inherited guard")
++	}
++}
++
++func TestCacheGuardFailClosed641(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	a := &auth.Auth{UID: "primary", Priority: 10}
++	b := &auth.Auth{UID: "backup", Priority: -20}
++	p.Add(a)
++	p.Add(b)
++	p.SetAccountRouting("weighted_round_robin", "fail_closed")
++	p.SetCacheGuard(CacheGuardPolicy{true, 1, 2, 1000})
++	for i := 0; i < 2; i++ {
++		p.ObserveCache(p.BeginCacheObservation(a), guardSample(10.0, 990.0))
++	}
++	if p.Pick("") != nil || p.PickStickyForRealm(b.UID, "m", "cn") != nil || p.CanDispatch(a, "m") {
++		t.Fatal("paused primary bypassed by a fallback or sticky assignment")
++	}
++}
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 5e7d97b682195aee9294a96a338a1451a317fd80..e481c0be38bce797cdce0e065a940dbed81b7d7e 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -50,6 +50,7 @@ type Status struct {
+ 	SoftStreak    int                `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
+ 	// 版本配置暂不可路由，独立于账号停用和冷却。
+ 	RealmUnavailable bool `json:"realm_unavailable,omitempty"`
++	CacheGuardPaused bool `json:"cache_guard_paused,omitempty"`
+ 	// RateLimitedModels 当前仍在限额的模型列表（issue #36 限额台账）。
+ 	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
+ 	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
+@@ -123,6 +124,8 @@ type ModelCostStatus struct {
+ }
+ 
+ type entry struct {
++	cacheGuard     *cacheGuardState
++	cacheEpoch     uint64
+ 	fileID         string // 只保留文件名摘要，供启动时区分损坏与删除
+ 	billingID      string // 仅用于核对余额和模型成本的原归属
+ 	balanceVersion uint64 // 仅在本进程内区分相同账号的在途余额查询，持有 p.mu 时访问。
+@@ -240,7 +243,7 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool)
+ // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
+ // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
+ func (e *entry) healthy(now time.Time) bool {
+-	if !e.a.RealmAllowed() || e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
++	if !e.a.RealmAllowed() || e.disabled || e.manualDisabled || e.cachePaused() || e.refreshRiskActive(now) {
+ 		return false
+ 	}
+ 	if now.Before(e.accountUntil()) {
+@@ -258,7 +261,7 @@ func (e *entry) healthy(now time.Time) bool {
+ // dispatchAllowed 是普通模式兜底和发送前复核共用的最低条件。
+ // 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
+ func (e *entry) dispatchAllowed(now time.Time, model string) bool {
+-	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.refreshRiskActive(now) &&
++	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.cachePaused() && !e.refreshRiskActive(now) &&
+ 		!e.creditCooling(now) && !e.serviceRateLimited(now) &&
+ 		!e.modelCooled(now, model)
+ }
+@@ -413,6 +416,7 @@ type stateAccount struct {
+ 	FileID    string `json:"file_id,omitempty"`
+ 	BillingID string `json:"billing_scope,omitempty"`
+ 
++	CacheGuard  *cacheGuardState  `json:"cache_guard,omitempty"`
+ 	RefreshRisk *RefreshRiskState `json:"refresh_risk,omitempty"`
+ 	Credits     int64             `json:"credits"`
+ 	Disabled    bool              `json:"disabled"`
+@@ -657,6 +661,8 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
+ 
+ // stateFile 持久化格式。
+ type stateFile struct {
++	CacheGuard *CacheGuardPolicy `json:"cache_guard,omitempty"`
++
+ 	Active   map[string][]string     `json:"active_by_realm,omitempty"`
+ 	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
+ 	Accounts map[string]stateAccount `json:"accounts"`
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index a429ff6725dc7fc9d9621364eda6fa9d135e92ba..adc6544ec5f0ddd5298ccc11ba2e4ffe0a7f4578 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -141,6 +141,7 @@ func (p *Pool) load() {
+ 	if json.Unmarshal(raw, &sf) != nil {
+ 		return
+ 	}
++	p.restoreCacheGuardLocked(sf.CacheGuard)
+ 	p.applyAccountsLocked(sf.Accounts)
+ 	p.primary = sf.Primary
+ 	p.active = sf.Active
+@@ -189,6 +190,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 			disabled:         s.Disabled,
+ 			reason:           s.Reason,
+ 			manualDisabled:   s.ManualDisabled,
++			cacheGuard:       s.CacheGuard,
+ 			manualReason:     s.ManualReason,
+ 			refreshRisk:      cloneRefreshRisk(s.RefreshRisk),
+ 			until:            s.Until,
+@@ -294,6 +296,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
+ 
+ func (p *Pool) applySnapshotLocked(s snapshot) {
+ 	p.byUID = map[string]*entry{}
++	p.restoreCacheGuardLocked(s.CacheGuard)
+ 	p.applyAccountsLocked(s.Accounts)
+ 	p.primary = s.Primary
+ 	p.active = s.Active
+@@ -457,6 +460,9 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
+ func (p *Pool) stateOverviewLocked() stateFile {
+ 	now := time.Now()
+ 	sf := stateFile{Accounts: map[string]stateAccount{}}
++	if c := p.cacheGuard; c.Valid() {
++		sf.CacheGuard = &c
++	}
+ 	for _, realm := range []string{"cn", "global"} {
+ 		if len(p.active[realm]) > 0 {
+ 			if sf.Active == nil {
+@@ -547,6 +553,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 			Disabled:         e.disabled,
+ 			Reason:           reason,
+ 			ManualDisabled:   e.manualDisabled,
++			CacheGuard:       e.cacheGuard,
+ 			ManualReason:     e.manualReason,
+ 			RefreshRisk:      cloneRefreshRisk(e.refreshRisk),
+ 			Until:            e.until,
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 40a288fba0aa9d4825b589c5c2ba994da9ad9507..e76eaef5642594070461474afc8b91f893888fc2 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -14,6 +14,7 @@ import (
+ )
+ 
+ type Pool struct {
++	cacheGuard CacheGuardPolicy
+ 	// 仅 NewWatched 设置，由创建时的监听器在首次同步账号目录后关闭。
+ 	authReady <-chan struct{}
+ 	// snapshotMu 仅串行化监听扫描和重登时的凭据复核，不阻塞普通选号。
+@@ -629,6 +630,10 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		e.creditExpiry, e.creditsExpiring = nil, 0
+ 		p.dirty.Store(true)
+ 	}
++	if e.billingID != billingID {
++		e.cacheGuard = nil
++		e.cacheEpoch++
++	}
+ 	if e.billingID != "" && e.billingID != billingID {
+ 		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
+ 		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 2db8d17a24dfec933c8121c8ed0e3628d4a6d6dd..790f60ca3195dcfbee52160930484526b01e5dde 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -924,7 +924,8 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+ 		CreditReserve:    e.a.CreditReserve,
+ 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
+ 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
+-		Cooling:          now.Before(until) || e.refreshRiskActive(now),
++		Cooling:          now.Before(until) || e.refreshRiskActive(now) || e.cachePaused(),
++		CacheGuardPaused: e.cachePaused(),
+ 		Reason:           reason,
+ 		Disabled:         e.disabled,
+ 		AuthFailures:     failures,
+@@ -958,7 +959,7 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+ 		// 取 until / breakerUntil / degradeUntil 中更远的截止（发现 5——熔断冷却的号
+ 		// 原实现只算 until，显示"冷却中却 0 秒恢复"；BreakerUntil 虽单独透出，两口径
+ 		// 不一致误导排查）。全部过期不会进入本分支（Cooling=false）。
+-		if remain := until.Sub(now); remain > 0 && !e.disabled && !e.manualDisabled &&
++		if remain := until.Sub(now); remain > 0 && !e.disabled && !e.manualDisabled && !e.cachePaused() &&
+ 			(e.refreshRisk == nil || !e.refreshRisk.NeedsReview) {
+ 			st.CoolRemaining = int64((remain-1)/time.Second) + 1
+ 		}
+diff --git a/internal/server/cache_guard.go b/internal/server/cache_guard.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..08a661119adbbe6d80a1f727a5e76035ac9c0dfa
+--- /dev/null
++++ b/internal/server/cache_guard.go
+@@ -0,0 +1,45 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++
++	"workbuddy2api/internal/pool"
++)
++
++func readGuardBody(w http.ResponseWriter, r *http.Request, value any) bool {
++	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
++	decoder.DisallowUnknownFields()
++	return decoder.Decode(value) == nil && decoder.Decode(new(any)) == io.EOF
++}
++
++func (h *Handler) adminCacheGuard(w http.ResponseWriter, r *http.Request) {
++	switch r.Method {
++	case http.MethodPut:
++		var body struct {
++			Enabled     *bool `json:"enabled"`
++			Threshold   *int  `json:"threshold"`
++			Consecutive *int  `json:"consecutive"`
++			MinTokens   *int  `json:"min_tokens"`
++		}
++		if !readGuardBody(w, r, &body) || body.Enabled == nil || body.Threshold == nil || body.Consecutive == nil || body.MinTokens == nil ||
++			!h.cfg.Pool.SetCacheGuard(pool.CacheGuardPolicy{Enabled: *body.Enabled, Threshold: *body.Threshold, Consecutive: *body.Consecutive, MinTokens: *body.MinTokens}) {
++			writeOpenAIError(w, 400, "invalid_request", "invalid cache guard policy")
++			return
++		}
++	case http.MethodPost:
++		var body struct {
++			PauseID string `json:"pause_id"`
++		}
++		if !readGuardBody(w, r, &body) || len(body.PauseID) != 32 {
++			writeOpenAIError(w, 400, "invalid_request", "invalid pause id")
++			return
++		}
++		if !h.cfg.Pool.ResumeCacheGuard(body.PauseID) {
++			writeOpenAIError(w, 409, "pause_changed", "cache guard pause no longer current")
++			return
++		}
++	}
++	writeJSON(w, 200, h.cfg.Pool.CacheGuardStatus())
++}
+diff --git a/internal/server/cache_guard_test.go b/internal/server/cache_guard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2281eeb1c4ffebbe43b4df25abf95c6440ce809c
+--- /dev/null
++++ b/internal/server/cache_guard_test.go
+@@ -0,0 +1,88 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++)
++
++func TestCacheGuardAdminAndChat641(t *testing.T) {
++	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "test-access", ExpiresAt: 9999999999})
++	calls := 0
++	low := strings.Replace(sseOK, `"prompt_tokens":1`, `"prompt_tokens":4000,"prompt_cache_hit_tokens":20,"prompt_cache_miss_tokens":1980`, 1)
++	reply := low
++	cfg := Config{Pool: p, APIKey: "test-admin",
++		Upstream: newFakeUpstream(t, func(string) (int, string, bool) { calls++; return 200, reply, true })}
++	h := NewHandler(cfg)
++	req := func(method, url, body string, auth bool, want int) string {
++		t.Helper()
++		r := httptest.NewRequest(method, url, strings.NewReader(body))
++		if auth {
++			r.Header.Set("Authorization", "Bearer test-admin")
++		}
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		if w.Code != want {
++			t.Fatalf("%s %s: got %d want %d %s", method, url, w.Code, want, w.Body.String())
++		}
++		if strings.Contains(w.Body.String(), "test-access") {
++			t.Fatal("credential leaked")
++		}
++		return w.Body.String()
++	}
++	const route = "/admin/cache-guard"
++	const policy = `{"enabled":true,"threshold":1,"consecutive":2,"min_tokens":1000}`
++	req("GET", route, "", true, 404)
++	req("PUT", route, policy, true, 404)
++	cfg.AdminEnabled = true
++	h = NewHandler(cfg)
++	req("PUT", route, policy, false, 401)
++	for _, bad := range []string{policy + "{}", `{"enabled":true}`, strings.Replace(policy, "true", "null", 1), strings.Replace(policy, ":2,", ":1,", 1), strings.Replace(policy, ":1,", ":100,", 1)} {
++		req("PUT", route, bad, true, 400)
++	}
++	req("PUT", route, policy, true, 200)
++	const chat = "/v1/chat/completions"
++	const nonstream = `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
++	const stream = `{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`
++	req("POST", chat, nonstream, true, 200)
++	reply = strings.Replace(low, `"prompt_cache_hit_tokens":20,`, "", 1)
++	req("POST", chat, stream, true, 200)
++	if len(p.CacheGuardStatus().Accounts) != 0 {
++		t.Fatal("missing hit treated as zero")
++	}
++	reply = strings.Replace(low, "data: [DONE]", `data: {"error":{"message":"broken"}}`, 1)
++	req("POST", chat, stream, true, 200)
++	if len(p.CacheGuardStatus().Accounts) != 0 {
++		t.Fatal("failed stream counted")
++	}
++	reply = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}],\"usage\":{\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":2000}}\n\n"
++	req("POST", chat, nonstream, true, 200)
++	if len(p.CacheGuardStatus().Accounts) != 0 {
++		t.Fatal("partial non-stream response counted")
++	}
++	reply = low
++	req("POST", chat, nonstream, true, 200)
++	if body := req("POST", chat, stream, true, 200); !strings.Contains(body, "[DONE]") {
++		t.Fatal("trigger response altered")
++	}
++	if calls != 6 {
++		t.Fatalf("replay %d", calls)
++	}
++	var s pool.CacheGuardStatus
++	result := req("GET", route, "", true, 200)
++	if json.Unmarshal([]byte(result), &s) != nil || len(s.Accounts) != 1 || s.Accounts[0].PauseID == "" || s.Accounts[0].Hit != 20 || s.Accounts[0].Miss != 1980 {
++		t.Fatalf("invalid status %s", result)
++	}
++	req("POST", chat, stream, true, 503)
++	if calls != 6 {
++		t.Fatal("still dispatched")
++	}
++	review := `{"pause_id":"` + s.Accounts[0].PauseID + `"}`
++	req("POST", route+"/resume", review, true, 200)
++	req("POST", route+"/resume", review, true, 409)
++	req("POST", chat, nonstream, true, 200)
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index a93c5f0100573598cdd2352fffc26b84c71ba619..ffbb9a2831968f49b10d7484568b760fb1218a85 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -256,6 +256,9 @@ func NewHandler(cfg Config) *Handler {
+ 	// 区分——路由一旦注册，"带 key 得 401 / GET 得 405 / JSON 信封 404" 三者都会
+ 	// 暴露管理面存在。
+ 	if cfg.AdminEnabled {
++		h.mux.HandleFunc("GET /admin/cache-guard", h.withAuth(h.adminCacheGuard))
++		h.mux.HandleFunc("PUT /admin/cache-guard", h.withAuth(h.adminCacheGuard))
++		h.mux.HandleFunc("POST /admin/cache-guard/resume", h.withAuth(h.adminCacheGuard))
+ 		h.mux.HandleFunc("POST /admin/accounts/{uid}/disable", h.withAuth(h.adminAccountDisable))
+ 		h.mux.HandleFunc("POST /admin/accounts/{uid}/enable", h.withAuth(h.adminAccountEnable))
+ 		h.mux.HandleFunc("POST /admin/accounts/{uid}/revive", h.withAuth(h.adminAccountRevive))
+@@ -1069,6 +1072,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			ctx = trace.watch(ctx)
+ 		}
+ 		origin := captureIdentity(acct)
++		observation := h.cfg.Pool.BeginCacheObservation(acct)
+ 		rc, status, respBody, terr := dispatch(ctx, acct, body, clientIP, chatMeta)
+ 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
+ 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
+@@ -1267,7 +1271,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			continue
+ 		}
+ 		// HTTP 200 可能只有错误帧。读完响应后才记成功、解除 11102 负缓存和写粘性。
+-		noteSuccess := func() {
++		noteSuccess := func(usage map[string]any, complete bool) {
++			if complete {
++				h.cfg.Pool.ObserveCache(observation, usage)
++			}
+ 			h.cfg.Pool.NoteSuccessFor(acct, origin.current)
+ 			if h.cfg.Pool.AuthByUID(acct.UID) != acct || !origin.current() {
+ 				return
+@@ -1286,7 +1293,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
+ 			// 组装请求上下文做判定）。
+ 			var firstResponse http.ResponseWriter
+-			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
++			var usage map[string]any
++			sErr := upstream.StreamWithUsage(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
+ 				return h.hintContext(bareModel, reqHasImage)
+ 			}), func(first *upstream.Error) bool {
+ 				if first.Kind.Throttled() || first.RequestRejected() {
+@@ -1294,9 +1302,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 					return true
+ 				}
+ 				return false
+-			})
++			}, &usage)
+ 			if sErr == nil {
+-				noteSuccess()
++				noteSuccess(usage, true)
+ 			} else if errors.As(sErr, &uerr) {
+ 				if uerr.RequestRejected() {
+ 					rc.Close()
+@@ -1365,7 +1373,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			rc.Close()
+ 			return
+ 		}
+-		resp, err := upstream.Aggregate(rc)
++		var complete bool
++		resp, err := upstream.AggregateWithCompletion(rc, &complete)
+ 		rc.Close()
+ 		if err != nil {
+ 			if errors.As(err, &uerr) {
+@@ -1395,7 +1404,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			st.status = http.StatusBadGateway
+ 			return
+ 		}
+-		noteSuccess()
++		usage, _ := resp["usage"].(map[string]any)
++		noteSuccess(usage, complete)
+ 		writeJSON(w, http.StatusOK, resp)
+ 		st.status = http.StatusOK
+ 		st.toks = completionTokens(resp)
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index 51eed6a58bf84e4db01c77e613f446886e89f812..4d7f311add973be3e095c65ad2100a679742819d 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -74,6 +74,13 @@ func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncated
+ // 与流式共用 nextSSEFrame，在明确的业务错误上立即终止，不能合成空回复。
+ // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
+ func Aggregate(r io.Reader) (map[string]any, error) {
++	return AggregateWithCompletion(r, nil)
++}
++
++// AggregateWithCompletion preserves the existing response on early EOF, while
++// allowing cache protection to distinguish it from a confirmed completion.
++func AggregateWithCompletion(r io.Reader, complete *bool) (map[string]any, error) {
++	var sawFinish bool
+ 	br := bufio.NewReaderSize(r, 64*1024)
+ 	var (
+ 		id, model     string
+@@ -226,6 +233,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 				}
+ 				if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+ 					finishReason = fr
++					sawFinish = true
+ 				}
+ 				if delta, ok := c["delta"].(map[string]any); ok {
+ 					if r2, ok := delta["role"].(string); ok && r2 != "" {
+@@ -323,6 +331,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 		// （不臆造：单边有值无法合成可信的 total）。
+ 		resp["usage"] = ensureUsageTotal(usage)
+ 	}
++	if complete != nil {
++		*complete = sawDone || sawFinish
++	}
+ 	return resp, nil
+ }
+ 
+@@ -627,6 +638,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ // StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
+ // HTTP 响应。回调返回 true 表示由调用方处理，流不再写入。心跳也算已开流。
+ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool) error {
++	return StreamWithUsage(w, r, retryAfter, hintFn, firstError, nil)
++}
++
++// StreamWithUsage exposes the last complete usage object seen by the same
++// parser that handles multiline frames, the first error and [DONE]. An
++// observation is meaningful only if the entire stream succeeds.
++func StreamWithUsage(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool, usage *map[string]any) error {
+ 	h := w.Header()
+ 	h.Set("Content-Type", "text/event-stream")
+ 	h.Set("Cache-Control", "no-cache")
+@@ -691,6 +709,11 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 		payload := frame.data
+ 		valid := 0
+ 		if obj := frame.obj; obj != nil {
++			if usage != nil {
++				if u, ok := obj["usage"].(map[string]any); ok {
++					*usage = u
++				}
++			}
+ 			// reasoningBackfill：记录整轮是否出现正文/工具调用，并累积思考原文。
+ 			// 放在错误帧早退之后 —— 上游错误帧不属于正常内容，不该参与判定。
+ 			if collectReasoning {

@@ -48,14 +48,17 @@ $upstreamScript = Join-Path $root 'upstream\start-workbuddy2api.cmd'
 $upstreamStopScript = Join-Path $root 'upstream\stop-workbuddy2api.cmd'
 if (Test-Path $upstreamScript) {
     Write-Host "[INFO] 正在启动上游 workbuddy2api 网关服务..." -ForegroundColor Cyan
-    & cmd.exe /c $upstreamScript
+    & cmd.exe /d /c $upstreamScript
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "本机网关启动失败（退出码 $LASTEXITCODE）。将继续启动管理面板，请查看上方错误并检查 upstream\wb2api.exe。"
+    }
 }
 
 # 5. 启动主控面板并唤起浏览器
 # 显示与浏览器必须用**可连接**地址：监听地址是通配时（0.0.0.0 / ::）拿它拼 URL
 # 会得到 http://:::7864 这种非法地址，浏览器打不开还会让人以为服务没起来。
 $connectHost = Get-WbConnectHost $bindHost
-Write-Host "[INFO] WorkBuddy Manager 已就绪: http://${connectHost}:${bindPort}（按 Ctrl+C 退出）" -ForegroundColor Green
+Write-Host "[INFO] 正在启动管理面板 http://${connectHost}:${bindPort}（按 Ctrl+C 退出）" -ForegroundColor Cyan
 Start-Process "http://${connectHost}:${bindPort}"
 
 try {

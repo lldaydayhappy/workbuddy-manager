@@ -1,0 +1,36 @@
+diff --git a/internal/auth/priority_test.go b/internal/auth/priority_test.go
+index 6152493..e48e154 100644
+--- a/internal/auth/priority_test.go
++++ b/internal/auth/priority_test.go
+@@ -31,7 +31,10 @@ func TestPriorityInvalidFallsBackToZeroAndClamps(t *testing.T) {
+ 	if err != nil || a.Priority != 0 {
+ 		t.Fatalf("invalid priority should default 0: %+v err=%v", a, err)
+ 	}
+-	for _, tc := range []struct{raw string; want int}{
++	for _, tc := range []struct {
++		raw  string
++		want int
++	}{
+ 		{`{"accessToken":"at","expiresAt":1,"uid":"u","priority":" 10 "}`, 10},
+ 		{`{"accessToken":"at","expiresAt":1,"uid":"u","priority":"-20"}`, -20},
+ 	} {
+diff --git a/internal/upstream/traffic_route_test.go b/internal/upstream/traffic_route_test.go
+index d9ffb36..5f807c1 100644
+--- a/internal/upstream/traffic_route_test.go
++++ b/internal/upstream/traffic_route_test.go
+@@ -326,9 +326,13 @@ func TestBoundRouteHonorsConfiguredTimeouts(t *testing.T) {
+ 	c1.HeaderTimeout = time.Second
+ 	c2.HeaderTimeout = 9 * time.Second
+ 	chat1, err := c1.clientForClass(a, trafficInference, true)
+-	if err != nil { t.Fatal(err) }
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	chat2, err := c2.clientForClass(a, trafficInference, true)
+-	if err != nil { t.Fatal(err) }
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	tr1, ok1 := chat1.Transport.(*http.Transport)
+ 	tr2, ok2 := chat2.Transport.(*http.Transport)
+ 	if !ok1 || !ok2 || tr1.ResponseHeaderTimeout != time.Second || tr2.ResponseHeaderTimeout != 9*time.Second {

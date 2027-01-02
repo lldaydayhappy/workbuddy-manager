@@ -1,0 +1,52 @@
+diff --git a/scripts/test_windows_start.py b/scripts/test_windows_start.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d3d38ff00905bce9b7a62599f4ace22346e2c7d
+--- /dev/null
++++ b/scripts/test_windows_start.py
+@@ -0,0 +1,24 @@
++"""Windows launch script exit codes and PID tracking."""
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++
++@unittest.skipUnless(os.name == 'nt', 'requires cmd.exe and Windows PowerShell')
++class WindowsStartTest(unittest.TestCase):
++    def test_invalid_executable_does_not_report_started(self):
++        with tempfile.TemporaryDirectory(prefix='wb launch ') as tmp:
++            root = Path(tmp)
++            script = Path(__file__).resolve().parents[1] / 'start-workbuddy2api.cmd'
++            shutil.copyfile(script, root / script.name)
++            (root / 'config.json').write_text('{}')
++            (root / 'wb2api.exe').write_bytes(b'invalid executable\n')
++            proc = subprocess.run(['cmd.exe', '/d', '/c', script.name], cwd=root,
++                                  capture_output=True, timeout=20)
++            self.assertIn(b'Start-Process', proc.stderr)
++            self.assertNotEqual(proc.returncode, 0, proc.stdout)
++            self.assertNotIn(b'WorkBuddy2API started', proc.stdout)
++            self.assertFalse((root / 'wb2api.pid').exists())
+diff --git a/start-workbuddy2api.cmd b/start-workbuddy2api.cmd
+index 31089100f7ac697f23973d3657dd8a9e210cd6a1..69e69957ac6b92a4e40a51a1cb30622afc93b4bc 100644
+--- a/start-workbuddy2api.cmd
++++ b/start-workbuddy2api.cmd
+@@ -25,9 +25,11 @@ if exist "%WB2API_PID_FILE%" (
+ )
+ 
+ if not exist "data" mkdir "data"
+-powershell -NoProfile -Command "$p=Start-Process -FilePath $env:WB2API_EXE -ArgumentList '-config','config.json' -WorkingDirectory $env:WB2API_ROOT -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:WB2API_ROOT 'data\server.out.log') -RedirectStandardError (Join-Path $env:WB2API_ROOT 'data\server.err.log') -PassThru; [IO.File]::WriteAllText($env:WB2API_PID_FILE, [string]$p.Id)"
+-if errorlevel 1 exit /b 1
+-
+-set /p WB2API_PID=<"%WB2API_PID_FILE%"
+-echo WorkBuddy2API started. PID=%WB2API_PID%
+-endlocal
++REM Start-Process can report a non-terminating error and return no object.
++powershell -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop';" ^
++  "$p=Start-Process -FilePath $env:WB2API_EXE -ArgumentList '-config','config.json' -WorkingDirectory $env:WB2API_ROOT -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:WB2API_ROOT 'data\server.out.log') -RedirectStandardError (Join-Path $env:WB2API_ROOT 'data\server.err.log') -PassThru;" ^
++  "if ($null -eq $p -or $p.Id -le 0) { throw 'WorkBuddy2API did not return a valid PID.' };" ^
++  "if ($p.WaitForExit(500)) { throw 'WorkBuddy2API exited during startup. See data\server.err.log.' };" ^
++  "[IO.File]::WriteAllText($env:WB2API_PID_FILE, [string]$p.Id);" ^
++  "Write-Output ('WorkBuddy2API started. PID=' + $p.Id)"
++exit /b %ERRORLEVEL%

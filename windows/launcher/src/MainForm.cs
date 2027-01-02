@@ -577,7 +577,7 @@ namespace WorkBuddyLauncher
                                     _wait = WaitKind.Healthy;
                                     _waitSince = DateTime.Now;
                                     _openBrowserOnHealthy = !quiet;
-                                    AppendLog("[RUN] 服务进程已拉起，等待健康检查…");
+                                    AppendLog("[RUN] 正在检查管理面板是否就绪…");
                                     UpdateButtons();
                                 });
                             });
@@ -603,7 +603,7 @@ namespace WorkBuddyLauncher
                         _wait = WaitKind.Healthy;
                         _waitSince = DateTime.Now;
                         _openBrowserOnHealthy = false;
-                        AppendLog("[RUN] 等待服务恢复…");
+                        AppendLog("[RUN] 等待管理面板恢复…");
                         UpdateButtons();
                     });
                 });
@@ -712,7 +712,7 @@ namespace WorkBuddyLauncher
                 {
                     _wait = WaitKind.None;
                     SetState(ProjectState.Running, null);
-                    AppendLog("[OK] 服务已就绪：" + AddressUrl() + (EnvConfig.IsWildcard(_currentHost) ? "（监听所有网卡，局域网可访问）" : ""));
+                    AppendLog("[OK] 管理面板已就绪：" + AddressUrl() + (EnvConfig.IsWildcard(_currentHost) ? "（监听所有网卡，局域网可访问）" : ""));
                     if (_openBrowserOnHealthy)
                     {
                         _openBrowserOnHealthy = false;

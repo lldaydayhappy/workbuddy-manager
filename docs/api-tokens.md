@@ -6,6 +6,10 @@
 > 代理线路与全局出口代理（`/api/proxy-routes*`、`/api/settings/proxy*`）同样仅会话：
 > 它们既决定流量从哪个出口出去，也是凭据载体。
 > 每日出口检测的开关也只接受管理员会话。令牌请求 `/api/proxies` 仅能读取线路名和默认值。
+> `GET /api/accounts/routing` 可用只读或管理员令牌查询。修改默认网关和同址分组共用的
+> 路由策略（`PUT /api/accounts/routing`）只接受管理员会话，使用任何 API Token 都会返回 403。
+> 管理员令牌可以修改单个账号的优先级（`PUT /api/accounts/{filename}/priority`），
+> 也可以在指定分组内批量调整（`PUT /api/accounts/priorities`）。
 > 本文档同时是该能力的**设计说明**与**安全约束清单**——改动前请先读「安全考量」
 > 与「接口」两节。
 >

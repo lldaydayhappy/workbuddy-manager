@@ -81,6 +81,26 @@ services:
       WB_LOGIN_RATE_WINDOW: ${WB_LOGIN_RATE_WINDOW:-}
       # 一键更新的下载代理 / GitHub 镜像加速（国内机器建议填后者）
       WB_UPDATE_PROXY: ${WB_UPDATE_PROXY:-}
+      # 出口代理与流量分类路由（默认 inherit，保持升级前行为）
+      WB_HTTP_PROXY: ${WB_HTTP_PROXY:-}
+      WB_DEFAULT_ACCOUNT_PROXY: ${WB_DEFAULT_ACCOUNT_PROXY:-}
+      WB_ROUTING_INFERENCE_MODE: ${WB_ROUTING_INFERENCE_MODE:-inherit}
+      WB_ROUTING_ACCOUNT_MODE: ${WB_ROUTING_ACCOUNT_MODE:-inherit}
+      WB_ROUTING_STICKY_MODE: ${WB_ROUTING_STICKY_MODE:-window}
+      WB_ROUTING_ACCOUNT_FAILOVER: ${WB_ROUTING_ACCOUNT_FAILOVER:-fail_closed}
+      WB_ROUTING_INFERENCE_FAILOVER: ${WB_ROUTING_INFERENCE_FAILOVER:-fail_closed}
+      WB_ROUTING_FAILURE_THRESHOLD: ${WB_ROUTING_FAILURE_THRESHOLD:-3}
+      WB_ROUTING_FAILURE_COOLDOWN_SECONDS: ${WB_ROUTING_FAILURE_COOLDOWN_SECONDS:-60}
+      WB_ROUTING_EXIT_CONCURRENCY: ${WB_ROUTING_EXIT_CONCURRENCY:-0}
+      WB_ROUTING_EXIT_RATE_PER_MIN: ${WB_ROUTING_EXIT_RATE_PER_MIN:-0}
+      WB_ROUTING_ACCOUNT_CONCURRENCY: ${WB_ROUTING_ACCOUNT_CONCURRENCY:-0}
+      WB_ROUTING_MAX_ACCOUNTS_PER_EXIT: ${WB_ROUTING_MAX_ACCOUNTS_PER_EXIT:-3}
+      # 空映射默认关闭备用模型。面板保存的规则优先，部署端可设 0 强制关闭。
+      WB_RATE_FALLBACK_ENABLED: "${WB_RATE_FALLBACK_ENABLED:-1}"
+      WB_RATE_FALLBACK_MAP: "${WB_RATE_FALLBACK_MAP:-}"
+      WB_HTTP_MAX_CONNECTIONS: ${WB_HTTP_MAX_CONNECTIONS:-100}
+      WB_HTTP_MAX_KEEPALIVE: ${WB_HTTP_MAX_KEEPALIVE:-20}
+      WB_HTTP_KEEPALIVE_SECONDS: ${WB_HTTP_KEEPALIVE_SECONDS:-5}
       WB_GITHUB_MIRROR: ${WB_GITHUB_MIRROR:-}
       # 进程 uid/gid。这里**写死 10001**，不跟 .env 里的 PUID/PGID 走：上游镜像里
       # 固定以 10001 运行（USER app），两边共享 auths/ 与 config.json 时 uid 必须
@@ -139,6 +159,8 @@ services:
         condition: service_healthy
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 留空由网关读取面板写入的配置文件，显式 true/false 会覆盖该文件。
+      WB2A_INFERENCE_DIRECT: "${WB2A_INFERENCE_DIRECT:-}"
     # 上游的配置里 auth_dir / state_file 是相对路径（"./auths"、"./data"），
     # 相对的是**工作目录**；把它指到数据目录，配置、账号、状态就都落在同一处，
     # 也与管理端的 WB_AUTH_DIR / WB_UPSTREAM_CONFIG 完全一致。

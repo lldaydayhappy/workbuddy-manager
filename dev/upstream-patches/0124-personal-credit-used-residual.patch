@@ -1,0 +1,194 @@
+diff --git a/internal/upstream/credit_reserve.go b/internal/upstream/credit_reserve.go
+index e84237352e9cd44c3be82d3dc3c7a147ef1b2509..90d73693c176e15a0a9adb7e7b9ad9bad654b378 100644
+--- a/internal/upstream/credit_reserve.go
++++ b/internal/upstream/credit_reserve.go
+@@ -351,22 +351,40 @@ func validBillingFields(ctx context.Context, raw []byte, mode billingFieldMode)
+ 	return visit(0, "")
+ }
+ 
+-// 企业额度沿用六位 JSON 数字。个人 summary 还会下发八位十进制字符串。
+-// 两种格式均拒绝指数、负值、静默截断和整数溢出。
+-func reserveFixed(amount, padding string) (int64, error) {
+-	if len(amount) > 32 || !summaryDecimal.MatchString(amount) {
++// 企业额度沿用六位 JSON 数字，个人 summary 还会下发八位十进制字符串。
++// #657 仅周期已用量可能有减法尾差，余额、冻结与总额始终要求精确。
++func reserveFixed(amount, padding string, cycleUsed bool) (int64, error) {
++	maxLen := 32
++	if len(padding) == 8 {
++		maxLen = 64
++	}
++	if len(amount) > maxLen || !summaryDecimal.MatchString(amount) {
+ 		return 0, errReserveUnknown
+ 	}
+ 	whole, fraction, _ := strings.Cut(amount, ".")
+ 	fraction = strings.TrimRight(fraction, "0")
+-	if len(fraction) > len(padding) {
+-		return 0, errReserveUnknown
++	var carry int64
++	hasTail := len(fraction) > len(padding)
++	if hasTail {
++		// 去掉末尾的零后，第 9 到 16 位必须全为 0 或全为 9，且还有尾数。
++		// 这等价于距最近八位定点值严格小于 10^-16 积分，无需使用浮点数。
++		if !cycleUsed || len(padding) != 8 || len(fraction) <= 16 {
++			return 0, errReserveUnknown
++		}
++		switch fraction[8:16] {
++		case "00000000":
++		case "99999999":
++			carry = 1
++		default:
++			return 0, errReserveUnknown
++		}
++		fraction = fraction[:8]
+ 	}
+ 	units, err := strconv.ParseInt(whole+fraction+padding[len(fraction):], 10, 64)
+-	if err != nil {
++	if err != nil || hasTail && units == math.MaxInt64 {
+ 		return 0, errReserveUnknown
+ 	}
+-	return units, nil
++	return units + carry, nil
+ }
+ 
+ var enterpriseCycleTime = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$`)
+@@ -420,8 +438,8 @@ func reserveBalance(data json.RawMessage, uid, enterpriseID string) (int64, erro
+ 	}
+ 	// 企业专用接口的 credit 是本周期已用，limitNum 是分配额度。
+ 	// 不限量(-1)与未知的响应均不构成可核验的数值余额。
+-	limit, e1 := reserveFixed(string(fields["limitnum"]), "000000")
+-	used, e2 := reserveFixed(string(fields["credit"]), "000000")
++	limit, e1 := reserveFixed(string(fields["limitnum"]), "000000", false)
++	used, e2 := reserveFixed(string(fields["credit"]), "000000", false)
+ 	if e1 != nil || e2 != nil || used > limit {
+ 		return 0, reserveBadAmount
+ 	}
+@@ -519,13 +537,17 @@ func reserveSummaryExpiry(raw json.RawMessage) bool {
+ }
+ 
+ func reserveSummaryAmount(raw json.RawMessage) (int64, error) {
++	return reserveCycleAmount(raw, false)
++}
++
++func reserveCycleAmount(raw json.RawMessage, cycleUsed bool) (int64, error) {
+ 	s := string(raw)
+ 	if len(raw) > 0 && raw[0] == '"' {
+ 		if json.Unmarshal(raw, &s) != nil {
+ 			return 0, errReserveUnknown
+ 		}
+ 	}
+-	return reserveFixed(s, "00000000")
++	return reserveFixed(s, "00000000", cycleUsed)
+ }
+ 
+ func summaryCount(raw json.RawMessage) bool {
+@@ -598,7 +620,7 @@ func (t summaryTotals) matches(key string, n int64) bool {
+ // 猜测当前周期，也不能从另一层汇总补齐缺失金额。
+ func summaryCycle(item resourceFields) (summaryTotals, error) {
+ 	size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
+-	used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
++	used, e2 := reserveCycleAmount(item["cycleusedcapacity"], true)
+ 	remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
+ 	frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
+ 	available, e5 := availableCycleCredits(size, used, remain, frozen)
+@@ -830,7 +852,10 @@ func (t summaryTotals) sourceCredits(groups []json.RawMessage, uid string) (int6
+ 			return 0, reserveBadGroup
+ 		}
+ 		row, err := summaryCycle(group)
+-		if err != nil || !sum.add(row) {
++		if err != nil {
++			return 0, err
++		}
++		if !sum.add(row) {
+ 			return 0, reserveBadGroup
+ 		}
+ 		if kind == "model_exclusive" {
+@@ -885,8 +910,11 @@ func (t summaryTotals) checkLegacyGroups(groups []json.RawMessage, uid string, c
+ 				unit = s
+ 			case "credits", "totalcredits", "usedcredits", "remaincredits", "remainingcredits", "availablecredits", "frozencredits":
+ 				n, err := reserveSummaryAmount(v)
++				if err != nil {
++					return reserveBadAmount
++				}
+ 				sum, present := sums[key]
+-				if err != nil || n > math.MaxInt64-sum || (i > 0 && !present) || (hasReference && !referenced.matches(key, n)) {
++				if n > math.MaxInt64-sum || (i > 0 && !present) || (hasReference && !referenced.matches(key, n)) {
+ 					return reserveBadGroup
+ 				}
+ 				sums[key] = sum + n
+diff --git a/internal/upstream/credit_reserve_sources_test.go b/internal/upstream/credit_reserve_sources_test.go
+index dd744236d05f2a7c3a972bb3c2f7c603376e2c28..aeb5735f136b26e14febb5e67ed6cdb52d2e7b93 100644
+--- a/internal/upstream/credit_reserve_sources_test.go
++++ b/internal/upstream/credit_reserve_sources_test.go
+@@ -59,6 +59,36 @@ func TestReserveSourceBreakdown(t *testing.T) {
+ 	}
+ }
+ 
++func TestReserveCycleUsedResidual657(t *testing.T) {
++	const data = `{"Packages":[{"PackageCode":"bonus","CapacityUnit":"credit",
++		"CycleTotalCapacity":"775","CycleUsedCapacity":"745.37999994","CycleRemainCapacity":"29.62000006"}],
++		"CreditGroups":[{"Kind":"benefit","CapacityUnit":"credit","TotalCount":24,
++		"CycleTotalCapacity":"775","CycleUsedCapacity":%s,"CycleRemainCapacity":"29.62000006","CycleFrozenCapacity":"0"}]}`
++	const tail = "745.379999939999999999999999999999999998"
++	a := &auth.Auth{UID: "uid", AccessToken: "fixture", Domain: "www.workbuddy.ai"}
++	for _, used := range []string{fmt.Sprintf("%q", tail), tail, "745.379999940000000000000000000000000002"} {
++		body := fmt.Sprintf(data, used)
++		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++			if r.URL.Hostname() != "www.workbuddy.ai" || r.URL.Path != resourceSummaryPath {
++				t.Fatal("unexpected billing request")
++			}
++			return jsonResp(200, `{"code":0,"data":`+body+"}"), nil
++		})
++		for _, floor := range []int64{29, 30} {
++			ok, err := c.CheckCreditReserve(context.Background(), a, floor, "")
++			if err != nil || ok != (floor == 29) {
++				t.Fatalf("floor=%d used=%s allow=%v err=%v", floor, used, ok, err)
++			}
++		}
++		// A complete package can carry the same subtraction residue as its source.
++		body = strings.Replace(body, `"745.37999994"`, used, 1)
++		resp, err := c.personalResources(a, 0)
++		if err != nil || resp.summary.remain != 2_962_000_006 || resp.summary.used != 74_537_999_994 {
++			t.Fatalf("display mismatch for used=%s err=%v", used, err)
++		}
++	}
++}
++
+ func TestReserveExclusiveCreditsAndFrozen(t *testing.T) {
+ 	// 120 total, 10 used, 5 frozen, 105 available. The model-specific portion
+ 	// also has frozen funds. Compare net amounts, preserving all 8 decimals.
+@@ -132,10 +162,10 @@ func TestReserveUnverifiedSources(t *testing.T) {
+ 		{"wrong owner", add(`"UserId":"another-user"`), "identity"},
+ 		{"tenant", add(`"TenantId":"another-tenant"`), "identity"},
+ 		{"misplaced", add(`"IsPaidUser":true`), "group_mismatch"},
+-		{"mismatched balance", grouped(strings.Replace(group, ":85", ":84", 1)), "group_mismatch"},
++		{"mismatched balance", grouped(strings.Replace(group, ":85", ":84", 1)), "amount"},
+ 		{"same net, different size", grouped(strings.Replace(strings.Replace(group, ":100", ":110", 1), ":10,", ":20,", 1)), "group_mismatch"},
+ 		{"same net, missing frozen", grouped(strings.Replace(strings.Replace(group, ":100", ":95", 1), ":5}", ":0}", 1)), "group_mismatch"},
+-		{"missing amount", grouped(strings.Replace(group, `,"CycleUsedCapacity":10`, "", 1)), "group_mismatch"},
++		{"missing amount", grouped(strings.Replace(group, `,"CycleUsedCapacity":10`, "", 1)), "amount"},
+ 		{"bad count", add(`"TotalCount":false`), "group_mismatch"},
+ 		{"blank name", add(`"Name":" "`), "group_mismatch"},
+ 		{"status", add(`"Status":1`), "group_mismatch"},
+diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
+index 0ea8dce54761595320c2bd5ec3b1074ad2b033a9..42022a2f06bbe348ced24e550dc0fc7bd0c555ac 100644
+--- a/internal/upstream/resource_summary.go
++++ b/internal/upstream/resource_summary.go
+@@ -568,6 +568,9 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 		remain := f.get("cyclecapacityremainprecise", "cycleremaincapacity", "cyclecapacityremain")
+ 		size := f.get("cyclecapacitysizeprecise", "cycletotalcapacity", "cyclecapacitysize")
+ 		used := f.get("cyclecapacityusedprecise", "cycleusedcapacity", "cyclecapacityused")
++		// #657 仅在完整的个人套餐周期里核对已用量尾差，明细和别名仍按原精度。
++		cycleUsed := page.kind == "packages" && size != nil && remain != nil &&
++			f["cyclecapacityusedprecise"] == nil && f["cycleusedcapacity"] != nil
+ 		frozen, err := summaryFrozen(f["cyclefrozencapacity"])
+ 		if err != nil || frozen > 0 && (size == nil || used == nil || remain == nil) {
+ 			return nil, errResourceUnknown
+@@ -594,7 +597,7 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 			return nil, errResourceUnknown
+ 		}
+ 		if used != nil {
+-			p.used, err = reserveSummaryAmount(used)
++			p.used, err = reserveCycleAmount(used, cycleUsed)
+ 			if err != nil || p.used > math.MaxInt64-p.remain {
+ 				return nil, errResourceUnknown
+ 			}

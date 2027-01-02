@@ -499,6 +499,57 @@ function cmd.exe {
             launch('service-tools.ps1', '', None)
 
 
+class WindowsStartupTest(unittest.TestCase):
+    def test_gateway_and_panel_failures_are_reported_separately(self) -> None:
+        """#640 网关失败后保留面板排障入口，面板进程本身失败才中断启动。"""
+        shell = shutil.which('powershell.exe') or shutil.which('pwsh')
+        if not shell:
+            self.skipTest('需要 PowerShell 执行临时启动脚本')
+        with tempfile.TemporaryDirectory(prefix='wb start ') as tmp:
+            root = Path(tmp)
+            (root / 'windows').mkdir()
+            (root / 'upstream').mkdir()
+            for name in ('start.ps1', 'service-tools.ps1', 'python-env.ps1'):
+                shutil.copyfile(_ROOT / 'windows' / name, root / 'windows' / name)
+            (root / 'windows/prepare.ps1').touch()
+            (root / 'upstream/start-workbuddy2api.cmd').touch()
+            runtime = root / '.runtime/python/python.exe'
+            runtime.parent.mkdir(parents=True)
+            runtime.touch()
+            # 只模拟网关退出码和面板进程，不访问端口、浏览器或真实运行时。
+            with (root / 'windows/python-env.ps1').open('a', encoding='utf-8') as env:
+                env.write(r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function cmd.exe { $global:LASTEXITCODE = [int]$env:TEST_GATEWAY_EXIT }
+function Get-NetTCPConnection {}
+function Start-Sleep {}
+function Start-Process {
+    if ($args[0] -like 'http://*') { Write-Host 'mock-browser'; exit 0 }
+    if ($env:TEST_PANEL -eq 'missing') { return }
+    [pscustomobject]@{ Id = 321; HasExited = ($env:TEST_PANEL -eq 'exited'); ExitCode = 2 }
+}
+""")
+
+            def run(entry: str, gateway: int, panel: str = 'ok') -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', str(root / 'windows' / entry), 'start'], cwd=root, timeout=20,
+                    env={**os.environ, 'TEST_GATEWAY_EXIT': str(gateway), 'TEST_PANEL': panel},
+                    capture_output=True, encoding='utf-8', errors='replace')
+
+            for entry, marker in (('start.ps1', 'mock-browser'), ('service-tools.ps1', 'PID 321')):
+                result = run(entry, 7)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertIn('本机网关启动失败（退出码 7）', result.stdout)
+                self.assertIn(marker, result.stdout)
+                self.assertNotIn('已就绪', result.stdout)
+            for state in ('missing', 'exited'):
+                result = run('service-tools.ps1', 0, state)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn('本机网关启动失败', result.stdout)
+                self.assertNotIn('已启动，PID', result.stdout)
+
+
 class WindowsHostSettingsTest(unittest.TestCase):
     """issue #368：启动器里保存的监听地址不能被 prepare 每次启动重置。
 
